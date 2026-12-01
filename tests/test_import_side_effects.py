@@ -53,7 +53,16 @@ def test_startup_init_still_initialises_when_called_explicitly(tmp_path):
     assert (data_dir / 'fleet_manager.db').exists()
 
 
-def test_app_startup_event_runs_startup_init():
+def test_app_startup_runs_startup_init(monkeypatch):
+    """Behaviour, not mechanism: starting the app must run startup_init exactly once (via lifespan or
+    on_event). Guards against a lifespan handler silently replacing the startup hook."""
+    from fastapi.testclient import TestClient
     from fleet_manager import app as appmod
-    handlers = [h.__name__ for h in appmod.app.router.on_startup]
-    assert 'run_startup_init' in handlers, f'startup handlers: {handlers}'
+    calls = []
+    monkeypatch.setattr(appmod, 'startup_init', lambda: calls.append(1))
+    async def idle():
+        import asyncio
+        await asyncio.sleep(3600)
+    monkeypatch.setattr(appmod, 'schedule_loop', idle)
+    with TestClient(appmod.app):
+        assert calls == [1], calls

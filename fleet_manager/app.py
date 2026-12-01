@@ -37,7 +37,10 @@ from .services.reliability import OperationBlocked, UNRESOLVED_HOLD_STATUSES, cr
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    # Start the scheduler with the app and cancel it on shutdown (the old on_event task was never cancelled).
+    # Not at import: importing the module must not touch the DB, seed users, or reconcile against HA.
+    # (A FastAPI lifespan replaces on_event handlers, so startup_init must run here.)
+    await asyncio.to_thread(startup_init)
+    # The scheduler starts with the app and is cancelled on shutdown (the old on_event task never was).
     task = asyncio.create_task(schedule_loop())
     try:
         yield
@@ -304,10 +307,6 @@ def startup_init():
             token = CredentialService().get_instance_token(db, instance_id)
             return HomeAssistantAdapter(instance, token)
         reconcile_startup(db, adapter_factory=adapter_factory)
-@app.on_event('startup')
-async def run_startup_init():
-    # Not at import: importing the module must not touch the DB, seed users, or reconcile against HA.
-    await asyncio.to_thread(startup_init)
 
 def current_session(request: Request, db: Session = Depends(get_db)):
     bearer=getattr(request.state,'api_principal',None)
