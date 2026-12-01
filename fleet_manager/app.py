@@ -18,7 +18,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.gzip import GZipMiddleware
 from pydantic import BaseModel, Field
 from sqlalchemy import text
-from sqlalchemy import or_
+from sqlalchemy import or_, update
 from sqlalchemy.orm import Session
 from .db import Base, engine, get_db, SessionLocal
 from .models import Approval, AuditEvent, BackupRecord, DeploymentPlan, Instance, InstanceCredential, JobRun, Notification, Operation, PolicySetting, Schedule, UpdateRecord, User, Session as AppSession, now
@@ -207,20 +207,42 @@ def run_schedule_cycle():
         from .services.bulk import run_cycle
         run_cycle(SessionLocal)
         with SessionLocal() as db:
-            sched = db.query(Schedule).filter(Schedule.enabled == True, Schedule.kind.in_(['update_discovery','monitor_and_act'])).order_by(Schedule.id).first()
-            if sched:
+            sched_ids = [row.id for row in db.query(Schedule).filter(
+                Schedule.enabled == True, Schedule.kind.in_(['update_discovery', 'monitor_and_act'])).order_by(Schedule.id).all()]
+        for sched_id in sched_ids:
+            with SessionLocal() as db:
+                sched = db.get(Schedule, sched_id)
+                if not sched or not sched.enabled:
+                    continue
                 interval = parse_schedule_seconds(sched.cron)
-                last_run_at = sched.last_run_at
-                if last_run_at and last_run_at.tzinfo is None:
-                    last_run_at = last_run_at.replace(tzinfo=timezone.utc)
-                due = not last_run_at or (now() - last_run_at).total_seconds() >= interval
-                if due:
+                previous = sched.last_run_at
+                if previous and previous.tzinfo is None:
+                    previous = previous.replace(tzinfo=timezone.utc)
+                started = now()
+                if previous and (started - previous).total_seconds() < interval:
+                    continue
+                # Claim the interval atomically (compare-and-set on last_run_at) BEFORE running, so a
+                # second loop or process that sees the same due schedule loses the race and skips it.
+                guard = (Schedule.last_run_at.is_(None)) if sched.last_run_at is None else (Schedule.last_run_at == sched.last_run_at)
+                claimed = db.execute(update(Schedule).where(Schedule.id == sched_id, guard).values(last_run_at=started)
+                                     .execution_options(synchronize_session=False)).rowcount
+                db.commit()
+                if not claimed:
+                    continue
+                try:
+                    db.expire_all()
                     if sched.kind == 'monitor_and_act':
                         monitor_and_act(db, auto_execute=False, actor='scheduler')
                     else:
                         run_update_discovery(db, actor='scheduler')
-                    sched.last_run_at = now()
                     db.commit()
+                except Exception:
+                    # A failed run must not consume the interval; release the claim so it retries.
+                    db.rollback()
+                    db.execute(update(Schedule).where(Schedule.id == sched_id, Schedule.last_run_at == started)
+                               .values(last_run_at=previous).execution_options(synchronize_session=False))
+                    db.commit()
+                    raise
     except Exception as exc:
         # Never silently lose scheduler failures: persist a diagnostic run.
         try:
