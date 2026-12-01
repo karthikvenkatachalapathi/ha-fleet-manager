@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 from collections import defaultdict
 from urllib.parse import urlencode
 import httpx
+from fastapi.responses import JSONResponse
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, RedirectResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
@@ -809,6 +810,12 @@ def restart_instance(instance_id:int, s=Depends(csrf), db: Session = Depends(get
     if op.status == 'succeeded':
         return {'ok': True, 'message': 'Restart already verified', 'state': op.state, 'operation_id': op.id,
                 'status': op.status, 'recovery': op.recovery_action}
+    if op.request_id != request_id:
+        # An unresolved operation already owns this action. Its send may have happened,
+        # so never dispatch again; the caller must verify via recovery instead.
+        return JSONResponse(status_code=409, content={'ok': False, 'message': 'A restart is already in progress or unresolved; verify Home Assistant instead of re-sending',
+                'state': op.state, 'status': op.status, 'operation_id': op.id, 'recovery': op.recovery_action})
+    db.commit()  # persist intent before any effect is sent
     token=CredentialService().get_instance_token(db, inst.id)
     try:
         HomeAssistantAdapter(inst, token).post('/api/services/homeassistant/restart', {})
@@ -902,8 +909,9 @@ def fix_repair(data: RepairFixIn, s=Depends(csrf), db: Session = Depends(get_db)
     try:
         adapter = HomeAssistantAdapter(inst, token)
         kind = 'repair_reboot' if requested_action == 'host_reboot' else 'repair_restart'
+        repair_request_id = secrets.token_urlsafe(12)
         try:
-            op = create_operation(db, kind=kind, instance=inst,
+            op = create_operation(db, kind=kind, instance=inst, request_id=repair_request_id,
                                   idempotency_key=f'{kind}:{inst.id}:{data.issue_id}',
                                   recovery_action='retry_restart',
                                   details={'issue_id': data.issue_id, 'domain': data.domain, 'actor': s.user.email})
@@ -911,6 +919,10 @@ def fix_repair(data: RepairFixIn, s=Depends(csrf), db: Session = Depends(get_db)
             raise HTTPException(409, 'Another incompatible operation is already active for this instance')
         if op.status == 'succeeded':
             return {'ok': True, 'message': 'Repair action already verified', 'operation_id': op.id, 'status': op.status, 'recovery': op.recovery_action}
+        if op.request_id != repair_request_id:
+            return JSONResponse(status_code=409, content={'ok': False, 'message': 'This repair is already in progress or unresolved; verify Home Assistant instead of re-sending',
+                    'status': op.status, 'operation_id': op.id, 'recovery': op.recovery_action})
+        db.commit()  # persist intent before any effect is sent
         reboot_result = {}
         if requested_action == 'host_reboot':
             adapter.trigger_shutdown_automations('host_reboot')
