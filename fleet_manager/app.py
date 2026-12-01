@@ -27,6 +27,7 @@ from .settings import SESSION_COOKIE, CSRF_HEADER
 from .services.auth import create_session, ensure_admin, ph, require_permission, validate_session, verify_password
 from .services.audit import audit
 from .services.credentials import CredentialService
+from .services.secret_settings import decrypt_secret_fields, encrypt_existing_secret_settings, encrypt_secret_fields
 from .services.ha_adapter import HomeAssistantAdapter, home_budget, persist_instance_health, sync_updates, validate_instance_url
 from .services.automation import create_instance_backup, install_update, load_auto_policy, monitor_and_act, review_update_for_auto, skip_update, update_matches_stack
 from .services.reliability import OperationBlocked, UNRESOLVED_HOLD_STATUSES, create_operation, migrate_operation_columns, public_error_message, reconcile_operation, reconcile_startup, safe_append_diagnostic, safe_exception_message, _safe
@@ -271,6 +272,8 @@ def startup_init():
     Base.metadata.create_all(engine)
     with SessionLocal() as db:
         ensure_app_defaults(db)
+        if encrypt_existing_secret_settings(db):
+            db.commit()
         ensure_admin(db)
         def adapter_factory(instance_id):
             instance = db.get(Instance, instance_id)
@@ -425,7 +428,7 @@ def load_json_setting(db: Session, key: str, default: dict | None = None) -> dic
         return dict(default or {})
     try:
         value = json.loads(row.value_json or '{}')
-        return value if isinstance(value, dict) else dict(default or {})
+        return decrypt_secret_fields(key, value) if isinstance(value, dict) else dict(default or {})
     except json.JSONDecodeError:
         return dict(default or {})
 
@@ -434,7 +437,7 @@ def save_json_setting(db: Session, key: str, value: dict, description: str):
     if not row:
         row = PolicySetting(key=key)
         db.add(row)
-    row.value_json = json.dumps(value)
+    row.value_json = json.dumps(encrypt_secret_fields(key, value))
     row.description = description
     return row
 

@@ -33,6 +33,7 @@ from .audit import audit
 from .credentials import CredentialService
 from .ha_adapter import HomeAssistantAdapter, persist_instance_health, sync_updates, _wall_clock
 from .release_parser import parse_breaking_sections, BREAKING_PATTERN
+from .secret_settings import decrypt_secret_fields
 from .reliability import create_operation, safe_append_diagnostic, safe_exception_message
 
 try:
@@ -105,7 +106,7 @@ def _load_json_setting(db: Session, key: str, default: dict) -> dict:
         return dict(default)
     if not isinstance(value, dict):
         return dict(default)
-    return {**default, **value}
+    return {**default, **decrypt_secret_fields(key, value)}
 
 
 def load_notification_settings(db: Session) -> dict:
