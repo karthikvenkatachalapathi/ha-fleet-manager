@@ -26,7 +26,7 @@ from .settings import SESSION_COOKIE, CSRF_HEADER
 from .services.auth import create_session, ensure_admin, ph, require_permission, validate_session, verify_password
 from .services.audit import audit
 from .services.credentials import CredentialService
-from .services.ha_adapter import HomeAssistantAdapter, persist_instance_health, sync_updates, validate_instance_url
+from .services.ha_adapter import HomeAssistantAdapter, home_budget, persist_instance_health, sync_updates, validate_instance_url
 from .services.automation import create_instance_backup, install_update, load_auto_policy, monitor_and_act, review_update_for_auto, skip_update, update_matches_stack
 from .services.reliability import OperationBlocked, UNRESOLVED_HOLD_STATUSES, create_operation, migrate_operation_columns, public_error_message, reconcile_operation, reconcile_startup, safe_append_diagnostic, safe_exception_message, _safe
 
@@ -159,6 +159,9 @@ def parse_schedule_seconds(value: str | None) -> int:
     if m: return max(300, int(m.group(1)) * 3600)
     return 6 * 3600
 
+HOME_SYNC_BUDGET_SECONDS = 120  # total time one home may take per discovery pass; the loop moves on after that
+
+
 def run_update_discovery(db: Session, *, actor: str = 'scheduler') -> dict:
     job = JobRun(kind='update_discovery', status='running', started_at=now(), details_json='{}')
     db.add(job); db.commit()
@@ -172,7 +175,7 @@ def run_update_discovery(db: Session, *, actor: str = 'scheduler') -> dict:
             if inst is None: raise RuntimeError('Instance no longer exists')
             token=CredentialService().get_instance_token(db,instance_id)
             # Autoflush must not turn health metadata into a network-held writer.
-            with db.no_autoflush:
+            with db.no_autoflush, home_budget(HOME_SYNC_BUDGET_SECONDS):
                 persist_instance_health(db,inst,token)
                 pending=sync_updates(db,inst,token)
             db.commit()

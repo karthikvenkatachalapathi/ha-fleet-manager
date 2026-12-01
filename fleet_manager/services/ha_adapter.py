@@ -1,5 +1,5 @@
 from __future__ import annotations
-import ipaddress, json, re, socket, ssl
+import contextlib, contextvars, ipaddress, json, re, socket, ssl, time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from html import unescape
@@ -28,6 +28,31 @@ def validate_instance_url(raw: str) -> str:
     if p.path not in ('', '/'):
         raise ValueError('Use the Home Assistant base URL only, without API paths')
     return raw.rstrip('/')
+
+_monotonic = time.monotonic
+_home_deadline: contextvars.ContextVar[float | None] = contextvars.ContextVar('ha_home_deadline', default=None)
+
+
+@contextlib.contextmanager
+def home_budget(seconds: float):
+    """Cap the total time spent talking to ONE home. Every adapter call inside clamps its timeout to
+    what is left, and refuses to start once the budget is gone, so a slow home cannot stall the fleet loop."""
+    token = _home_deadline.set(_monotonic() + seconds)
+    try:
+        yield
+    finally:
+        _home_deadline.reset(token)
+
+
+def _bounded(default_timeout: float) -> float:
+    deadline = _home_deadline.get()
+    if deadline is None:
+        return default_timeout
+    remaining = deadline - _monotonic()
+    if remaining <= 0:
+        raise TimeoutError('Home time budget exhausted')
+    return min(default_timeout, remaining)
+
 
 def resolve_host(host: str) -> list[str]:
     try:
@@ -88,7 +113,7 @@ class HomeAssistantAdapter:
     def get(self, path: str):
         if not path.startswith('/api/'):
             raise ValueError('Only Home Assistant /api paths are allowed')
-        with httpx.Client(follow_redirects=False, timeout=20, verify=True, trust_env=False) as client:
+        with httpx.Client(follow_redirects=False, timeout=_bounded(20), verify=True, trust_env=False) as client:
             r=client.get(self.base+path, headers=self._headers())
             if 300 <= r.status_code < 400:
                 raise RuntimeError('Redirects are not followed to protect credentials')
@@ -100,7 +125,7 @@ class HomeAssistantAdapter:
     def _post_allowed(self, path: str, payload: dict, *, timeout: int = 12):
         from .api_policy import assert_live_access
         assert_live_access(self.instance.id, write=True)
-        with httpx.Client(follow_redirects=False, timeout=timeout, verify=True, trust_env=False) as client:
+        with httpx.Client(follow_redirects=False, timeout=_bounded(timeout), verify=True, trust_env=False) as client:
             r=client.post(self.base+path, headers=self._headers(), json=payload)
             if 300 <= r.status_code < 400:
                 raise RuntimeError('Redirects are not followed to protect credentials')
@@ -125,6 +150,7 @@ class HomeAssistantAdapter:
         return {'config': cfg, 'state_count': len(states)}
 
     def websocket_command(self, command_type: str, payload: dict | None = None, *, timeout: int = 15):
+        timeout = _bounded(timeout)
         parsed = urlparse(self.base)
         scheme = 'wss' if parsed.scheme == 'https' else 'ws'
         url = f'{scheme}://{parsed.netloc}/api/websocket'
