@@ -31,7 +31,7 @@ from ..models import (
 from ..settings import APP_TIMEZONE
 from .audit import audit
 from .credentials import CredentialService
-from .ha_adapter import HomeAssistantAdapter, persist_instance_health, sync_updates
+from .ha_adapter import HomeAssistantAdapter, persist_instance_health, sync_updates, _wall_clock
 from .release_parser import parse_breaking_sections, BREAKING_PATTERN
 from .reliability import create_operation, safe_append_diagnostic, safe_exception_message
 
@@ -285,6 +285,8 @@ def append_vault_update_log(title: str, lines: list[str]) -> None:
 
 
 RELEASE_MAX_REDIRECTS = 4
+RELEASE_FETCH_TOTAL_SECONDS = 20   # whole fetch, all hops; httpx timeouts are per read and a trickle evades them
+RELEASE_ALLOWED_PORTS = {80, 443}
 
 
 def _public_release_url(url: str | None) -> bool:
@@ -299,6 +301,8 @@ def _public_release_url(url: str | None) -> bool:
         p = urlparse(url)
         host = (p.hostname or '').lower()
         if p.scheme not in {'http', 'https'} or not host or p.username or p.password:
+            return False
+        if p.port not in (None, *RELEASE_ALLOWED_PORTS):
             return False
         if host == 'localhost' or host.endswith(('.local', '.localhost', '.internal', '.lan')):
             return False
@@ -322,7 +326,8 @@ def fetch_release_notes(url: str | None) -> tuple[str | None, str | None]:
         return None, 'missing_or_non_public_release_url'
     try:
         current = url
-        with httpx.Client(follow_redirects=False, timeout=20, trust_env=False, headers={'User-Agent': 'HomeAssistantFleetManager/automation'}) as client:
+        with httpx.Client(follow_redirects=False, timeout=20, trust_env=False, headers={'User-Agent': 'HomeAssistantFleetManager/automation'}) as client, \
+                _wall_clock(client, RELEASE_FETCH_TOTAL_SECONDS):
             for _hop in range(RELEASE_MAX_REDIRECTS + 1):
                 assert current is not None
                 with client.stream('GET', current) as r:
