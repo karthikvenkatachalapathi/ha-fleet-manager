@@ -927,7 +927,7 @@ def fix_repair(data: RepairFixIn, s=Depends(csrf), db: Session = Depends(get_db)
         if requested_action == 'host_reboot':
             adapter.trigger_shutdown_automations('host_reboot')
             inst.connectivity_state='restarting'; inst.health_state='restarting'; inst.last_failed_connection=now()
-            db.flush()
+            db.commit()  # release the SQLite write lock; never hold it across the sleep or the HA reboot call
             time.sleep(3)
             reboot_result = adapter.host_reboot()
         elif requested_action == 'ha_restart':
