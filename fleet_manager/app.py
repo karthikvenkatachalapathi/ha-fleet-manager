@@ -3,6 +3,7 @@ import asyncio
 import json
 import re
 import time
+import hmac
 import secrets
 import smtplib
 from email.message import EmailMessage
@@ -309,7 +310,7 @@ def current_session(request: Request, db: Session = Depends(get_db)):
 def csrf(request: Request, s=Depends(current_session)):
     if getattr(request.state,'api_principal',None) is not None:return s
     if request.method not in {'GET','HEAD','OPTIONS'}:
-        if request.headers.get(CSRF_HEADER) != s.csrf_token:
+        if not hmac.compare_digest(str(request.headers.get(CSRF_HEADER) or '').encode(), str(s.csrf_token or '').encode()):
             raise HTTPException(403, 'CSRF validation failed')
     return s
 
@@ -553,7 +554,8 @@ def ready(db: Session = Depends(get_db)):
     return {'ok': True, 'database': 'ok'}
 @app.post('/api/auth/login')
 def login(data: LoginIn, response: Response, request: Request, db: Session = Depends(get_db)):
-    key=f'{request.client.host if request.client else "unknown"}:{data.email.lower()}'
+    # Key on the same normalised identity the lookup below uses, so padding or re-casing cannot buy a fresh counter.
+    key=f'{request.client.host if request.client else "unknown"}:{data.email.strip().lower()}'
     cutoff=datetime.now(timezone.utc)-LOGIN_WINDOW
     LOGIN_FAILURES[key]=[t for t in LOGIN_FAILURES[key] if t>cutoff]
     if len(LOGIN_FAILURES[key]) >= LOGIN_MAX_FAILURES:
