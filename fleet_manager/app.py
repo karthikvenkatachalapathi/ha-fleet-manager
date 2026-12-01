@@ -1,5 +1,6 @@
 from __future__ import annotations
 import asyncio
+from contextlib import asynccontextmanager
 import json
 import re
 import time
@@ -34,7 +35,21 @@ from .services.ha_adapter import HomeAssistantAdapter, home_budget, persist_inst
 from .services.automation import create_instance_backup, install_update, load_auto_policy, monitor_and_act, review_update_for_auto, skip_update, update_matches_stack, create_notification
 from .services.reliability import OperationBlocked, UNRESOLVED_HOLD_STATUSES, create_operation, migrate_operation_columns, public_error_message, reconcile_operation, reconcile_startup, safe_append_diagnostic, safe_exception_message, _safe, aware_utc
 
-app = FastAPI(title='Home Assistant Fleet Manager', version='0.1.0')
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    # Start the scheduler with the app and cancel it on shutdown (the old on_event task was never cancelled).
+    task = asyncio.create_task(schedule_loop())
+    try:
+        yield
+    finally:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+
+app = FastAPI(title='Home Assistant Fleet Manager', version='0.1.0', lifespan=lifespan)
 app.add_middleware(GZipMiddleware, minimum_size=1024)
 ROOT = __import__('pathlib').Path(__file__).resolve().parents[1]
 app.mount('/assets', StaticFiles(directory=ROOT / 'fleet_manager' / 'static'), name='assets')
@@ -293,10 +308,6 @@ def startup_init():
 async def run_startup_init():
     # Not at import: importing the module must not touch the DB, seed users, or reconcile against HA.
     await asyncio.to_thread(startup_init)
-
-@app.on_event('startup')
-async def start_scheduler_task():
-    asyncio.create_task(schedule_loop())
 
 def current_session(request: Request, db: Session = Depends(get_db)):
     bearer=getattr(request.state,'api_principal',None)
