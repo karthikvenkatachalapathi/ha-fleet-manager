@@ -169,6 +169,22 @@ def reconcile_operation(db: Session, op: Operation, *, adapter=None, now_value: 
     expected_status = _hist.deleted[0] if _hist.deleted else previous_status
     verified = False
     error = None
+
+    def lost_race() -> bool:
+        """Fence: the HA call can be slow. If another writer moved this operation meanwhile, its transition wins;
+        never overwrite it with a verdict based on the older status. The no-op UPDATE is a compare-and-set that also
+        takes the write lock, so the check and our writes cannot interleave. On a lost race, drop everything this
+        call staged on the row (refresh) so no evidence is written over the winner's record. Every status write in
+        this function, including the early returns, goes through here first."""
+        claimed = db.execute(
+            sql_update(Operation).where(Operation.id == op.id, Operation.status == expected_status).values(updated_at=Operation.updated_at)
+            .execution_options(synchronize_session=False)
+        ).rowcount
+        if claimed:
+            return False
+        db.refresh(op)
+        return True
+
     try:
         if op.kind in {'restart', 'repair_restart', 'repair_reboot'}:
             if adapter is None: raise RuntimeError('verification adapter unavailable')
@@ -185,6 +201,7 @@ def reconcile_operation(db: Session, op: Operation, *, adapter=None, now_value: 
                 _save(op, {'disconnect_observed': True, 'disconnect_error': error})
                 deadline = aware_utc(op.deadline_at)
                 if deadline is None or current < deadline:
+                    if lost_race(): return op
                     op.status = 'reconnecting'; op.state = 'reconnecting'
                     return op
         elif op.kind == 'update_install':
@@ -194,6 +211,7 @@ def reconcile_operation(db: Session, op: Operation, *, adapter=None, now_value: 
             verified = bool(target and attrs.get('installed_version') == target and not attrs.get('in_progress') and state.get('state') not in {'installing', 'updating'})
             deadline = aware_utc(op.deadline_at)
             if not verified and (deadline is None or current < deadline) and (attrs.get('in_progress') or state.get('state') in {'installing', 'updating'}):
+                if lost_race(): return op
                 op.status = previous_status if previous_status in {'outcome_unknown', 'action_required'} else 'reconnecting'
                 op.state = 'Target still in progress; previous hold preserved'
                 _save(op, {'verification': 'still_in_progress', 'verified': False}); return op
@@ -219,6 +237,7 @@ def reconcile_operation(db: Session, op: Operation, *, adapter=None, now_value: 
                 completed = parse_ha_datetime(response.get('last_completed_automatic_backup'))
                 belongs_to_operation = bool(started and attempted and attempted >= started - timedelta(seconds=30))
                 if belongs_to_operation and response.get('state') == 'create_backup':
+                    if lost_race(): return op
                     op.status = 'reconnecting'; op.state = 'reconnecting'
                     _save(op, {'verification': 'backup_in_progress'})
                     return op
@@ -235,6 +254,7 @@ def reconcile_operation(db: Session, op: Operation, *, adapter=None, now_value: 
                 if automatic_failed:
                     # Reconciliation observes existing effects only. It must never
                     # submit a fallback backup from startup, polling or a retry read.
+                    if lost_race(): return op
                     op.status = 'failed'; op.state = 'Automatic backup failed — explicit new request required'
                     op.ended_at = current; op.error_code = 'automatic_backup_failed'
                     _save(op, {'verification': 'automatic_backup_failed', 'verified': False,
@@ -267,15 +287,8 @@ def reconcile_operation(db: Session, op: Operation, *, adapter=None, now_value: 
         # Done before the fence below so no writer lock is held across this HA call.
         from .automation import _restart_repair_issues
         repairs = _restart_repair_issues(adapter)
-    # Fence: the HA call above can be slow. If another writer moved this operation meanwhile, its
-    # transition wins; never overwrite it with a verdict based on the older status. The no-op UPDATE
-    # is a compare-and-set that also takes the write lock, so the check and our writes cannot interleave.
-    claimed = db.execute(
-        sql_update(Operation).where(Operation.id == op.id, Operation.status == expected_status).values(updated_at=Operation.updated_at)
-        .execution_options(synchronize_session=False)
-    ).rowcount
-    if not claimed:
-        db.refresh(op)
+    # Final fence (see lost_race above): covers the common path through the end of the function.
+    if lost_race():
         return op
     if verified:
         op.error_code = None; op.error_message = None
