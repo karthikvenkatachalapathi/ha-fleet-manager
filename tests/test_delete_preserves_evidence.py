@@ -14,7 +14,9 @@ def _clean():
     yield
     db = SessionLocal()
     try:
+        from fleet_manager.models import DeletedInstanceArchive
         db.query(Operation).delete(); db.query(BackupRecord).delete(); db.query(InstanceCredential).delete()
+        db.query(DeletedInstanceArchive).delete()   # deleting a home writes an archive row; leave none behind for other files
         db.query(AuditEvent).filter(AuditEvent.action == 'instance_deleted').delete()
         db.query(Instance).filter(Instance.friendly_name.like('Evid%')).delete(synchronize_session=False)
         db.query(User).filter(User.email.like('evid-%@example.local')).delete(synchronize_session=False)
