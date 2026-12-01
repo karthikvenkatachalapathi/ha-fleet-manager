@@ -75,6 +75,10 @@ def test_snapshot_is_bounded_for_huge_histories():
     db.commit()
     TestClient(app).delete(f'/api/instances/{inst_id}', cookies={'hafm_session': sess.id}, headers={'x-csrf-token': sess.csrf_token})
     db.expire_all()
-    meta = json.loads(db.query(AuditEvent).filter_by(action='instance_deleted', resource_id=str(inst_id)).one().metadata_json)
-    assert len(meta['operations']) <= 100 and meta['operations_total'] == 301, (len(meta['operations']), meta.get('operations_total'))
+    raw = db.query(AuditEvent).filter_by(action='instance_deleted', resource_id=str(inst_id)).one().metadata_json
+    assert len(raw) < 4000, 'snapshot would be truncated by the audit size cap'
+    meta = json.loads(raw)
+    assert 1 <= len(meta['operations']) < 301 and meta['operations_total'] == 301, (len(meta['operations']), meta.get('operations_total'))
+    assert meta['operations'][0]['id'] > meta['operations'][-1]['id'], 'newest first'
+    assert meta['backups_total'] == 1
     db.close()

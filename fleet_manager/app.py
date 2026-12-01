@@ -949,12 +949,42 @@ def update_instance(instance_id:int, data: InstanceUpdateIn, s=Depends(csrf), db
     audit(db, action='instance_updated', resource_type='instance', actor_user_id=s.user_id, resource_id=inst.id, instance_id=inst.id, before=before, after=after)
     db.commit(); return serialize_instance(inst)
 
+DELETE_EVIDENCE_BUDGET = 3500  # audit() truncates metadata at 4000 chars; truncated JSON would be unreadable
+
+
+def _instance_delete_evidence(db: Session, instance_id: int) -> dict:
+    """Compact, secret-free snapshot of what happened to a home, kept in the audit trail because the
+    Operation and BackupRecord rows are deleted with it. Newest first, trimmed whole-row so the JSON
+    stays valid inside the audit size cap. Free-text/details fields are omitted: they are where secrets hide."""
+    ops_q = db.query(Operation).filter_by(instance_id=instance_id).order_by(Operation.id.desc())
+    backups_q = db.query(BackupRecord).filter_by(instance_id=instance_id).order_by(BackupRecord.id.desc())
+    evidence = {'operations': [], 'operations_total': ops_q.count(), 'backups': [], 'backups_total': backups_q.count()}
+
+    def fits(extra) -> bool:
+        return len(json.dumps({**evidence, 'probe': extra}, sort_keys=True)) <= DELETE_EVIDENCE_BUDGET
+
+    for b in backups_q.limit(10).all():
+        row = {'id': b.id, 'backup_id': b.backup_id, 'status': b.status,
+               'completed_at': b.completed_at.strftime('%Y-%m-%dT%H:%MZ') if b.completed_at else None}
+        if not fits(row):
+            break
+        evidence['backups'].append(row)
+    for o in ops_q.limit(200).all():
+        row = {'id': o.id, 'kind': o.kind, 'status': o.status, 'error_code': o.error_code,
+               'ended_at': o.ended_at.strftime('%Y-%m-%dT%H:%MZ') if o.ended_at else None}
+        if not fits(row):
+            break
+        evidence['operations'].append(row)
+    return evidence
+
+
 @app.delete('/api/instances/{instance_id}')
 def delete_instance(instance_id:int, s=Depends(csrf), db: Session = Depends(get_db)):
     require_permission(s,'add_instances')
     inst=db.get(Instance, instance_id)
     if not inst: raise HTTPException(404,'Instance not found')
     before={'name': inst.friendly_name, 'url_host': inst.url.split('//')[-1].split('/')[0]}
+    evidence = _instance_delete_evidence(db, inst.id)
     db.query(Approval).filter_by(instance_id=inst.id).delete(synchronize_session=False)
     db.query(Notification).filter_by(instance_id=inst.id).delete(synchronize_session=False)
     db.query(BackupRecord).filter_by(instance_id=inst.id).delete(synchronize_session=False)
@@ -962,7 +992,7 @@ def delete_instance(instance_id:int, s=Depends(csrf), db: Session = Depends(get_
     db.query(UpdateRecord).filter_by(instance_id=inst.id).delete(synchronize_session=False)
     db.query(InstanceCredential).filter_by(instance_id=inst.id).delete(synchronize_session=False)
     db.delete(inst)
-    audit(db, action='instance_deleted', resource_type='instance', actor_user_id=s.user_id, resource_id=instance_id, instance_id=instance_id, before=before)
+    audit(db, action='instance_deleted', resource_type='instance', actor_user_id=s.user_id, resource_id=instance_id, instance_id=instance_id, before=before, metadata=evidence)
     db.commit(); return {'ok': True, 'id': instance_id}
 
 @app.post('/api/instances/{instance_id}/replace-credential')
