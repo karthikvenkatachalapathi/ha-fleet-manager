@@ -32,7 +32,7 @@ from ..settings import APP_TIMEZONE
 from .audit import audit
 from .credentials import CredentialService
 from .ha_adapter import HomeAssistantAdapter, persist_instance_health, sync_updates
-from .release_parser import parse_breaking_sections
+from .release_parser import parse_breaking_sections, BREAKING_PATTERN
 from .reliability import create_operation, safe_append_diagnostic, safe_exception_message
 
 try:
@@ -54,7 +54,7 @@ DEFAULT_AUTO_POLICY = {
     'core_haos_manual_only': True,
 }
 MAX_RELEASE_BYTES = 250_000
-BREAKING_RE = re.compile(r'(breaking changes?|backward.?incompatible|action required|migration required|manual migration|deprecated|removed|upgrade notes?)', re.I)
+BREAKING_RE = re.compile(rf'({BREAKING_PATTERN})', re.I)
 UPDATE_FEATURE_BACKUP = 8
 DEFAULT_NOTIFICATION_SETTINGS = {
     'ntfy_enabled': False,
