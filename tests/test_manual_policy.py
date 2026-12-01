@@ -131,3 +131,42 @@ def test_retry_of_a_hard_manual_install_needs_confirm_before_any_ha_contact(ctx,
         assert touched == [] and calls == [], touched
     finally:
         db.query(Operation).filter_by(id=oid).delete(); db.commit(); db.close()
+
+
+# ---- API-token principals must meet the same gate as session users ----
+
+def _bearer(db, role, instance_id):
+    import json as _json, secrets as _secrets
+    from datetime import timedelta
+    from fleet_manager.models import ApiPrincipal, ApiToken, now
+    from fleet_manager.services.api_auth import hash_token
+    p = ApiPrincipal(name=f'mp-{role}', owner='tests', purpose='tests', role=role, instance_ids_json=_json.dumps([instance_id]),
+                     all_instances=False, include_future_instances=False, enabled=True)
+    db.add(p); db.flush()
+    tid = _secrets.token_hex(6); raw = f'fleet.{tid}.{_secrets.token_urlsafe(32)}'
+    db.add(ApiToken(id=tid, principal_id=p.id, verifier=hash_token(raw), created_by=1, expires_at=now() + timedelta(days=1)))
+    db.commit()
+    return {'headers': {'Authorization': f'Bearer {raw}'}}, p.id
+
+
+@pytest.mark.parametrize('role', ['admin', 'read'])
+def test_api_token_cannot_bulk_install_a_hard_manual_update_without_confirm(ctx, monkeypatch, role):
+    c, auth, ids, calls = ctx
+    import fleet_manager.services.bulk as bulk
+    queued = []
+    monkeypatch.setattr(bulk, 'enqueue', lambda db, **kw: queued.append(kw['update_ids']) or {'status': 'queued'})
+    db = SessionLocal()
+    try:
+        inst_id = db.get(UpdateRecord, ids['core']).instance_id
+        hdr, pid = _bearer(db, role, inst_id)
+        body = {'action': 'update', 'update_ids': [ids['core']]}
+        r = c.post('/api/updates/bulk', json=body, **hdr)
+        assert r.status_code in (403, 409), f'{role} token got {r.status_code} without confirm: {r.text[:160]}'
+        assert queued == [], 'a hard-manual update was queued by a token without confirmation'
+        if role == 'read':
+            r2 = c.post('/api/updates/bulk', json={**body, 'confirm_hard_manual': True}, **hdr)
+            assert r2.status_code in (401, 403), f'read token got {r2.status_code} even with confirm'
+            assert queued == []
+    finally:
+        from fleet_manager.models import ApiPrincipal, ApiToken
+        db.query(ApiToken).filter(ApiToken.principal_id == pid).delete(); db.query(ApiPrincipal).filter_by(id=pid).delete(); db.commit(); db.close()
