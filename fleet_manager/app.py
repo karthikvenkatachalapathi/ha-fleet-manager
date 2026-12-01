@@ -67,6 +67,9 @@ class BulkUpdateIn(BaseModel):
     update_ids: list[int]
     action: str
     reason: str | None = None
+    confirm_hard_manual: bool = False
+class InstallIn(BaseModel):
+    confirm: bool = False
 class RepairFixIn(BaseModel):
     instance_id: int
     domain: str
@@ -1011,8 +1014,10 @@ def updates(s=Depends(current_session), db: Session = Depends(get_db)):
     # The dashboard read serves the last scheduler-synced snapshot. Never put
     # per-entity Home Assistant network I/O on this latency-sensitive path.
     # Install still performs a live target-version preflight before dispatch.
+    policy=load_auto_policy(db)
     for u in records:
-        d=serialize_update(u); d['instance']=inst.get(u.instance_id).friendly_name if inst.get(u.instance_id) else None; rows.append(d)
+        d=serialize_update(u); d['instance']=inst.get(u.instance_id).friendly_name if inst.get(u.instance_id) else None
+        d['hard_manual']=bool(update_is_hard_manual(u, policy)); rows.append(d)
     return rows
 @app.post('/api/deployments')
 def create_deployment(data: DeploymentPlanIn, s=Depends(csrf), db: Session = Depends(get_db)):
@@ -1094,8 +1099,21 @@ def update_is_hard_manual(update: UpdateRecord, policy: dict | None = None) -> b
         or bool(update_matches_stack(update, policy.get('excluded_stacks') or []))
     )
 
+def require_hard_manual_confirmation(s, db: Session, updates, confirmed: bool) -> None:
+    """Manual dispatch must honour the same hard-manual policy automation does (Core/OS/Supervisor/Firmware,
+    excluded stacks): the actor needs approve_critical_updates AND an explicit confirmation. Order matters:
+    permission first so a caller without it learns nothing from the 409."""
+    policy = load_auto_policy(db)
+    hard = [u for u in updates if u is not None and update_is_hard_manual(u, policy)]
+    if not hard:
+        return
+    require_permission(s, 'approve_critical_updates')
+    if not confirmed:
+        raise HTTPException(409, 'Hard-manual update (' + ', '.join(sorted({u.category or u.component for u in hard})) + '): confirm explicitly to proceed')
+
+
 @app.post('/api/updates/{update_id}/install')
-def install_single_update(update_id:int, s=Depends(csrf), db: Session = Depends(get_db)):
+def install_single_update(update_id:int, s=Depends(csrf), db: Session = Depends(get_db), data: InstallIn | None = None):
     require_permission(s,'execute_updates')
     upd=db.get(UpdateRecord, update_id)
     if not upd: raise HTTPException(404,'Update not found')
@@ -1105,6 +1123,7 @@ def install_single_update(update_id:int, s=Depends(csrf), db: Session = Depends(
         raise HTTPException(422,'Skipped update — re-enable in HA first')
     if upd.installation_state != 'available':
         raise HTTPException(422,'Update is not pending')
+    require_hard_manual_confirmation(s, db, [upd], bool(data and data.confirm))
     op=install_update(db, inst, upd, actor=f'user:{s.user.email}')
     db.commit(); return {'ok': op.status in {'succeeded','accepted','action_required'}, 'status': op.status, 'state': op.state, 'operation_id': op.id, 'update': serialize_update(upd), 'details': _safe(json.loads(op.details_json or '{}'))}
 
@@ -1118,6 +1137,9 @@ def bulk_updates(data: BulkUpdateIn, s=Depends(csrf), db: Session = Depends(get_
     if action not in {'update', 'skip', 'review'}:
         raise HTTPException(422, 'Action must be update, skip, or review')
     require_permission(s, 'execute_updates' if action in {'update', 'skip'} else 'view_updates')
+    if action == 'update':
+        found = db.query(UpdateRecord).filter(UpdateRecord.id.in_(unique_ids)).all()
+        require_hard_manual_confirmation(s, db, found, bool(getattr(data, 'confirm_hard_manual', False)))
     return enqueue(db, update_ids=unique_ids, action=action, submitter=s)
 @app.get('/api/notifications')
 def notifications(s=Depends(current_session), db: Session = Depends(get_db)):
@@ -1172,13 +1194,20 @@ def resolve_operation_hold(operation_id:int, data: OperationResolveIn, s=Depends
     return {'ok': True, 'operation_id': op.id, 'status': op.status, 'state': op.state}
 
 @app.post('/api/operations/{operation_id}/retry')
-def retry_operation(operation_id:int, s=Depends(csrf), db: Session = Depends(get_db)):
+def retry_operation(operation_id:int, s=Depends(csrf), db: Session = Depends(get_db), data: InstallIn | None = None):
     require_permission(s, 'execute_updates')
     op = db.get(Operation, operation_id)
     if not op:
         raise HTTPException(404, 'Operation not found')
     if op.status not in {'failed', 'outcome_unknown', 'verification_pending', 'accepted'}:
         raise HTTPException(409, f'Operation is not retryable while {op.status}')
+    if op.kind == 'update_install':
+        # Gate BEFORE any contact with HA: a retry re-sends the install, so it needs the same confirmation.
+        try:
+            target = db.get(UpdateRecord, json.loads(op.details_json or '{}').get('update_id'))
+        except (ValueError, TypeError):
+            target = None
+        require_hard_manual_confirmation(s, db, [target], bool(data and data.confirm))
     inst = db.get(Instance, op.instance_id) if op.instance_id else None
     if not inst:
         raise HTTPException(422, 'Operation has no instance')

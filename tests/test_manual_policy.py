@@ -109,3 +109,25 @@ def test_update_payload_tells_the_ui_which_updates_are_hard_manual(ctx):
     rows = {u['id']: u for u in c.get('/api/updates', **auth['admin']).json()}
     assert rows[ids['core']]['hard_manual'] is True
     assert rows[ids['addon']]['hard_manual'] is False
+
+
+def test_retry_of_a_hard_manual_install_needs_confirm_before_any_ha_contact(ctx, monkeypatch):
+    import json
+    import fleet_manager.app as appmod
+    c, auth, ids, calls = ctx
+    touched = []
+    monkeypatch.setattr(appmod, 'reconcile_operation', lambda *a, **k: touched.append('reconcile'))
+    monkeypatch.setattr(appmod, 'HomeAssistantAdapter', lambda *a, **k: touched.append('adapter'))
+    db = SessionLocal()
+    upd = db.get(UpdateRecord, ids['core'])
+    op = Operation(kind='update_install', instance_id=upd.instance_id, status='failed', state='failed',
+                   details_json=json.dumps({'update_id': upd.id}))
+    db.add(op); db.commit(); oid = op.id
+    try:
+        r = c.post(f'/api/operations/{oid}/retry', **auth['admin'])
+        assert r.status_code == 409, r.text
+        r = c.post(f'/api/operations/{oid}/retry', json={'confirm': True}, **auth['maint'])
+        assert r.status_code == 403, r.text
+        assert touched == [] and calls == [], touched
+    finally:
+        db.query(Operation).filter_by(id=oid).delete(); db.commit(); db.close()
