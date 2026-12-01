@@ -157,6 +157,17 @@ def current_terminal_hold(op: Operation, current: datetime | None = None) -> boo
     return durable_dispatch(op) or bool(deadline and deadline >= aware_utc(current or now()) - timedelta(hours=12))
 
 
+def is_connectivity_loss(exc: BaseException) -> bool:
+    """True only for errors that mean the home could not be reached (what a restart looks like from
+    outside): timeouts, refused/reset connections, transport failures, and gateway 502/503/504.
+    PermissionError (an OSError, but an auth failure here), DNS/validation ValueErrors, redirect refusals
+    and parse errors are NOT connectivity loss."""
+    import httpx
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code in {502, 503, 504}
+    return isinstance(exc, (TimeoutError, ConnectionError, httpx.TransportError))
+
+
 def reconcile_operation(db: Session, op: Operation, *, adapter=None, now_value: datetime | None = None) -> Operation:
     current = aware_utc(now_value or now())
     assert current is not None
@@ -198,7 +209,12 @@ def reconcile_operation(db: Session, op: Operation, *, adapter=None, now_value: 
                     error = 'restart disconnect not observed'
             except Exception as exc:
                 error = type(exc).__name__
-                _save(op, {'disconnect_observed': True, 'disconnect_error': error})
+                if is_connectivity_loss(exc):
+                    _save(op, {'disconnect_observed': True, 'disconnect_error': error})
+                else:
+                    # An auth failure, DNS error, refused redirect or malformed reply says nothing about
+                    # whether the home restarted. Record it, but never as restart evidence.
+                    _save(op, {'last_probe_error': error})
                 deadline = aware_utc(op.deadline_at)
                 if deadline is None or current < deadline:
                     if lost_race(): return op
