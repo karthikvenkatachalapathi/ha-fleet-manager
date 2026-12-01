@@ -16,7 +16,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, RedirectResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.gzip import GZipMiddleware
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import text
 from sqlalchemy import or_, update
 from sqlalchemy.orm import Session
@@ -24,7 +24,7 @@ from .db import Base, engine, get_db, SessionLocal
 from .models import Approval, AuditEvent, BackupRecord, DeploymentPlan, Instance, InstanceCredential, JobRun, Notification, Operation, PolicySetting, Schedule, UpdateRecord, User, Session as AppSession, now
 from . import settings
 from .settings import SESSION_COOKIE, CSRF_HEADER
-from .services.auth import create_session, ensure_admin, ph, require_permission, validate_session, verify_password
+from .services.auth import PERMISSIONS, create_session, ensure_admin, ph, require_permission, validate_session, verify_password
 from .services.audit import audit
 from .services.credentials import CredentialService
 from .services.secret_settings import decrypt_secret_fields, encrypt_existing_secret_settings, encrypt_secret_fields
@@ -561,7 +561,7 @@ def login(data: LoginIn, response: Response, request: Request, db: Session = Dep
         raise HTTPException(429, 'Too many failed login attempts; try again later')
     login_id = data.email.strip().lower()
     user=db.query(User).filter(or_(User.email == login_id, User.username == data.email.strip())).one_or_none()
-    if not user or not verify_password(user.password_hash, data.password):
+    if not user or not user.is_active or not verify_password(user.password_hash, data.password):
         LOGIN_FAILURES[key].append(datetime.now(timezone.utc))
         audit(db, action='failed_login', resource_type='auth', result='failed', metadata={'email': data.email}); db.commit()
         raise HTTPException(401, 'Invalid email or password')
@@ -575,6 +575,75 @@ def logout(response: Response, s=Depends(csrf), db: Session = Depends(get_db)):
 @app.get('/api/session')
 def session(s=Depends(current_session)):
     return {'authenticated': True, 'user': serialize_user(s.user), 'csrf_token': s.csrf_token}
+
+class UserAdminIn(BaseModel):
+    role: str | None = None
+    is_active: bool | None = None
+
+    @model_validator(mode='after')
+    def _something(self):
+        if not self.model_fields_set & {'role', 'is_active'}:
+            raise ValueError('Nothing to change')
+        if 'role' in self.model_fields_set and self.role not in PERMISSIONS:
+            raise ValueError('Unknown role')
+        if 'is_active' in self.model_fields_set and self.is_active is None:
+            raise ValueError('is_active must be true or false')
+        return self
+
+
+def serialize_user_admin(u: User):
+    return {'id': u.id, 'email': u.email, 'username': u.username or '', 'display_name': u.display_name or '',
+            'role': u.role, 'is_active': bool(u.is_active), 'created_at': u.created_at.isoformat() if u.created_at else None}
+
+
+def would_remove_last_admin(db: Session, user: User, *, new_role: str | None, new_active: bool | None) -> bool:
+    """True if applying this change would leave no active admin."""
+    ends_admin = (user.role == 'admin' and user.is_active) and (
+        (new_role is not None and new_role != 'admin') or (new_active is False))
+    if not ends_admin:
+        return False
+    return db.query(User).filter(User.role == 'admin', User.is_active.is_(True), User.id != user.id).count() == 0
+
+
+@app.get('/api/users')
+def list_users(s=Depends(current_session), db: Session = Depends(get_db)):
+    require_permission(s, 'manage_users')
+    return [serialize_user_admin(u) for u in db.query(User).order_by(User.email).all()]
+
+
+@app.patch('/api/users/{user_id}')
+def update_user_admin(user_id: int, data: UserAdminIn, s=Depends(csrf), db: Session = Depends(get_db)):
+    require_permission(s, 'manage_users')
+    user = db.get(User, user_id)
+    if not user:
+        raise HTTPException(404, 'User not found')
+    new_role = data.role if 'role' in data.model_fields_set else None
+    new_active = data.is_active if 'is_active' in data.model_fields_set else None
+    role_changes = new_role is not None and new_role != user.role
+    active_changes = new_active is not None and new_active != bool(user.is_active)
+    if not (role_changes or active_changes):
+        return serialize_user_admin(user)
+    if user.id == s.user_id:
+        raise HTTPException(409, 'You cannot change your own role or deactivate yourself; ask another admin.')
+    if would_remove_last_admin(db, user, new_role=new_role, new_active=new_active):
+        raise HTTPException(409, 'This would leave no active administrator.')
+    before = serialize_user_admin(user)
+    if role_changes:
+        user.role = new_role
+    if active_changes:
+        user.is_active = new_active
+        if not new_active:
+            for sess in db.query(AppSession).filter(AppSession.user_id == user.id, AppSession.revoked_at.is_(None)).all():
+                sess.revoked_at = now()
+    after = serialize_user_admin(user)
+    if role_changes:
+        audit(db, action='user_role_changed', resource_type='user', actor_user_id=s.user_id, resource_id=user.id, before=before, after=after)
+    if active_changes:
+        audit(db, action='user_deactivated' if not new_active else 'user_reactivated', resource_type='user',
+              actor_user_id=s.user_id, resource_id=user.id, before=before, after=after)
+    db.commit()
+    return after
+
 
 @app.get('/api/user/settings')
 def user_settings(s=Depends(current_session)):
@@ -752,6 +821,10 @@ def oidc_callback(request: Request, code: str | None = None, state: str | None =
     if not user:
         user = User(email=email, username=profile.get('preferred_username') or None, display_name=profile.get('name') or None, password_hash=ph.hash(secrets.token_urlsafe(32)), role='admin')
         db.add(user); db.flush()
+    elif not user.is_active:
+        audit(db, action='oidc_login_denied', resource_type='auth', result='failed', metadata={'reason': 'account_deactivated'})
+        db.commit()
+        return oidc_error_page('This account has been deactivated. Ask an administrator.', status_code=403)
     elif profile.get('name') and not user.display_name:
         user.display_name = profile.get('name')
     sess = create_session(db, user)
