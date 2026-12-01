@@ -1,5 +1,5 @@
 from __future__ import annotations
-import contextlib, contextvars, ipaddress, json, re, socket, ssl, time
+import contextlib, contextvars, ipaddress, json, re, socket, ssl, threading, time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from html import unescape
@@ -52,6 +52,33 @@ def _bounded(default_timeout: float) -> float:
     if remaining <= 0:
         raise TimeoutError('Home time budget exhausted')
     return min(default_timeout, remaining)
+
+
+DEFAULT_GET_TIMEOUT = 20
+
+
+@contextlib.contextmanager
+def _wall_clock(client, total: float):
+    """httpx timeouts are per read, so a home that trickles one byte at a time never trips them. Shut the
+    connection down from a watchdog once the total time is spent; the blocked read then fails promptly."""
+    def cut():
+        try:
+            pool = getattr(client, '_transport', None)
+            pool = getattr(pool, '_pool', None)
+            for conn in list(getattr(pool, 'connections', []) or []):
+                stream = getattr(getattr(conn, '_connection', None), '_network_stream', None)
+                sock = stream.get_extra_info('socket') if stream is not None else None
+                if sock is not None:
+                    sock.shutdown(socket.SHUT_RDWR)
+        except Exception:
+            pass
+    timer = threading.Timer(total, cut)
+    timer.daemon = True
+    timer.start()
+    try:
+        yield
+    finally:
+        timer.cancel()
 
 
 def resolve_host(host: str) -> list[str]:
@@ -113,7 +140,8 @@ class HomeAssistantAdapter:
     def get(self, path: str):
         if not path.startswith('/api/'):
             raise ValueError('Only Home Assistant /api paths are allowed')
-        with httpx.Client(follow_redirects=False, timeout=_bounded(20), verify=True, trust_env=False) as client:
+        total = _bounded(DEFAULT_GET_TIMEOUT)
+        with httpx.Client(follow_redirects=False, timeout=total, verify=True, trust_env=False) as client, _wall_clock(client, total):
             r=client.get(self.base+path, headers=self._headers())
             if 300 <= r.status_code < 400:
                 raise RuntimeError('Redirects are not followed to protect credentials')
@@ -125,7 +153,8 @@ class HomeAssistantAdapter:
     def _post_allowed(self, path: str, payload: dict, *, timeout: int = 12):
         from .api_policy import assert_live_access
         assert_live_access(self.instance.id, write=True)
-        with httpx.Client(follow_redirects=False, timeout=_bounded(timeout), verify=True, trust_env=False) as client:
+        total = _bounded(timeout)
+        with httpx.Client(follow_redirects=False, timeout=total, verify=True, trust_env=False) as client, _wall_clock(client, total):
             r=client.post(self.base+path, headers=self._headers(), json=payload)
             if 300 <= r.status_code < 400:
                 raise RuntimeError('Redirects are not followed to protect credentials')
