@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import secrets
 import smtplib
 import time
 from dataclasses import dataclass
@@ -694,11 +695,16 @@ def monitor_and_act(db: Session, *, auto_execute: bool = True, actor: str = 'aut
 def create_instance_backup(db: Session, inst: Instance, *, actor: str = 'user') -> BackupRecord:
     token = CredentialService().get_instance_token(db, inst.id)
     adapter = HomeAssistantAdapter(inst, token)
-    op = create_operation(db, kind='backup_create', instance=inst,
+    request_id = secrets.token_urlsafe(12)
+    op = create_operation(db, kind='backup_create', instance=inst, request_id=request_id,
                           idempotency_key=f'backup_create:{inst.id}',
                           recovery_action='verify_backup', details={'actor': actor}, deadline_seconds=900)
     existing = db.query(BackupRecord).filter(BackupRecord.details_json.like(f'%"operation_id": {op.id}%')).order_by(BackupRecord.id.desc()).first()
     if existing and op.status in {'succeeded', 'verification_pending', 'outcome_unknown'}:
+        return existing
+    if existing and op.request_id != request_id:
+        # An earlier request already owns this backup and it is still unresolved (queued/running).
+        # Its send may have happened; never send a second backup. Return the existing record.
         return existing
     rec = BackupRecord(instance_id=inst.id, provider='home_assistant', status='running', started_at=now(), name=f'Fleet Manager backup {ct_now()}')
     db.add(rec); db.flush()
@@ -738,9 +744,12 @@ def create_instance_backup(db: Session, inst: Instance, *, actor: str = 'user') 
                 # execution, so trying the next known backup service cannot
                 # duplicate a backup. Authentication/conflict errors and all
                 # transport/5xx failures remain ambiguous and stop immediately.
-                definitively_unsupported = status_code in {400, 404, 405, 422} or any(
-                    marker in message for marker in ('not found', 'unknown service', 'service not found')
+                server_or_transport = isinstance(exc, (TimeoutError, httpx.TimeoutException, httpx.TransportError)) or (
+                    status_code is not None and status_code >= 500
                 )
+                definitively_unsupported = not server_or_transport and (status_code in {400, 404, 405, 422} or any(
+                    marker in message for marker in ('not found', 'unknown service', 'service not found')
+                ))
                 if not definitively_unsupported:
                     # A timeout, disconnect, or 5xx may mean HA accepted the
                     # request. Never submit a second backup in that ambiguity.

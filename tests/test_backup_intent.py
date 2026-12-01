@@ -4,9 +4,24 @@ import pytest
 from fastapi.testclient import TestClient
 
 from fleet_manager.db import Base, SessionLocal, engine
-from fleet_manager.models import BackupRecord, Instance, Operation, User
+from fleet_manager.models import BackupRecord, Instance, InstanceCredential, Operation, User
 from fleet_manager.services.credentials import CredentialService
 from fleet_manager.services.reliability import create_operation, migrate_operation_columns
+
+
+@pytest.fixture(autouse=True)
+def _leave_no_rows():
+    """Other tests count rows in shared tables; remove everything this file creates."""
+    yield
+    db = SessionLocal()
+    try:
+        for model in (BackupRecord, Operation, InstanceCredential):
+            db.query(model).delete()
+        db.query(Instance).filter(Instance.friendly_name.like('Bk%')).delete(synchronize_session=False)
+        db.query(User).filter(User.email.like('bk-%@example.local')).delete(synchronize_session=False)
+        db.commit()
+    finally:
+        db.close()
 
 
 def _setup(email, name):
