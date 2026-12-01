@@ -593,6 +593,9 @@ def update_user_settings(data: UserSettingsIn, s=Depends(csrf), db: Session = De
         if len(data.new_password) < 12:
             raise HTTPException(422, 'Password must be at least 12 characters')
         user.password_hash = ph.hash(data.new_password)
+        # A stolen cookie must not outlive the password it was issued under: end every other session.
+        for other in db.query(AppSession).filter(AppSession.user_id == user.id, AppSession.id != s.id, AppSession.revoked_at.is_(None)).all():
+            other.revoked_at = now()
     after = serialize_user(user)
     audit(db, action='user_settings_updated', resource_type='user', actor_user_id=user.id, resource_id=user.id, before=before, after=after)
     db.commit(); return after
