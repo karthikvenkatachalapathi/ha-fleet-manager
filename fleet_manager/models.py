@@ -52,6 +52,8 @@ class Instance(Base):
     maintenance_window: Mapped[str | None] = mapped_column(String(200), nullable=True)
     update_policy: Mapped[str] = mapped_column(String(80), default='Manual')
     maintenance_hold: Mapped[bool] = mapped_column(Boolean, default=False)
+    # Max seconds one discovery pass may spend on this home. NULL = use the fleet default (120).
+    sync_budget_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
     credential_created_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     credential_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_successful_auth: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

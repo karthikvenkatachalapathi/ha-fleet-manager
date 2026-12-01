@@ -404,6 +404,16 @@ def safe_append_diagnostic(writer: Callable[[], object]) -> bool:
         return False
 
 
+def migrate_instance_columns(engine) -> None:
+    """Add instance columns introduced after first release (SQLite create_all never alters existing tables)."""
+    if engine.url.get_backend_name() != 'sqlite':
+        return
+    with engine.begin() as conn:
+        existing = {row[1] for row in conn.execute(text('PRAGMA table_info(instances)')).all()}
+        if existing and 'sync_budget_seconds' not in existing:
+            conn.execute(text('ALTER TABLE instances ADD COLUMN sync_budget_seconds INTEGER'))
+
+
 def migrate_operation_columns(engine):
     if engine.dialect.name != 'sqlite': return
     wanted = {

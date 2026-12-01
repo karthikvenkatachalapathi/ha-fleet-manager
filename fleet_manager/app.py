@@ -33,7 +33,7 @@ from .services.secret_settings import decrypt_secret_fields, encrypt_existing_se
 from .services.archive import archive_instance, purge_expired_archives, serialize_archive
 from .services.ha_adapter import HomeAssistantAdapter, home_budget, persist_instance_health, sync_updates, validate_instance_url
 from .services.automation import create_instance_backup, install_update, load_auto_policy, monitor_and_act, review_update_for_auto, skip_update, update_matches_stack, create_notification
-from .services.reliability import OperationBlocked, UNRESOLVED_HOLD_STATUSES, create_operation, migrate_operation_columns, public_error_message, reconcile_operation, reconcile_startup, safe_append_diagnostic, safe_exception_message, _safe, aware_utc
+from .services.reliability import OperationBlocked, UNRESOLVED_HOLD_STATUSES, create_operation, migrate_operation_columns, public_error_message, reconcile_operation, reconcile_startup, safe_append_diagnostic, safe_exception_message, _safe, aware_utc, migrate_instance_columns
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
@@ -79,6 +79,7 @@ class InstanceUpdateIn(BaseModel):
     environment: str | None = None
     location: str | None = None
     tags: list[str] | None = None
+    sync_budget_seconds: int | None = Field(default=None, ge=10, le=900)  # null = reset to default
 class DeploymentPlanIn(BaseModel):
     name: str
     update_ids: list[int]
@@ -148,6 +149,7 @@ class TestNotificationIn(NotificationSettingsIn):
 
 def ensure_app_defaults(db: Session):
     migrate_operation_columns(engine)
+    migrate_instance_columns(engine)
     if engine.url.get_backend_name() == 'sqlite':
         existing = {row[1] for row in db.execute(text('PRAGMA table_info(users)')).all()}
         if 'username' not in existing:
@@ -202,7 +204,7 @@ def run_update_discovery(db: Session, *, actor: str = 'scheduler') -> dict:
             if inst is None: raise RuntimeError('Instance no longer exists')
             token=CredentialService().get_instance_token(db,instance_id)
             # Autoflush must not turn health metadata into a network-held writer.
-            with db.no_autoflush, home_budget(HOME_SYNC_BUDGET_SECONDS):
+            with db.no_autoflush, home_budget(inst.sync_budget_seconds or HOME_SYNC_BUDGET_SECONDS):
                 persist_instance_health(db,inst,token)
                 pending=sync_updates(db,inst,token)
             db.commit()
@@ -415,6 +417,8 @@ def serialize_instance(i: Instance):
     return {k:getattr(i,k) for k in ['id','friendly_name','url','environment','location','installation_type','ha_core_version','supervisor_version','ha_os_version','connectivity_state','health_state','available_updates','critical_updates','pending_approvals','backup_compliance_state','maintenance_window','update_policy','maintenance_hold'] } | {
         'tags':[t for t in i.tags.split(',') if t],
         'credential_configured': True,
+        'sync_budget_seconds': i.sync_budget_seconds,
+        'sync_budget_effective': i.sync_budget_seconds or HOME_SYNC_BUDGET_SECONDS,
         'credential_created_at': i.credential_created_at.isoformat() if i.credential_created_at else None,
         'credential_updated_at': i.credential_updated_at.isoformat() if i.credential_updated_at else None,
         'last_successful_auth': i.last_successful_auth.isoformat() if i.last_successful_auth else None,
@@ -963,6 +967,7 @@ def update_instance(instance_id:int, data: InstanceUpdateIn, s=Depends(csrf), db
     if data.environment is not None: inst.environment=data.environment
     if data.location is not None: inst.location=data.location
     if data.tags is not None: inst.tags=','.join(data.tags)
+    if 'sync_budget_seconds' in data.model_fields_set: inst.sync_budget_seconds=data.sync_budget_seconds  # explicit null resets
     inst.last_successful_connection=now(); inst.connectivity_state='online'; inst.health_state='healthy'
     after={'name': inst.friendly_name, 'url_host': inst.url.split('//')[-1].split('/')[0], 'environment': inst.environment, 'location': inst.location, 'tags': inst.tags, 'token_replaced': bool(candidate_token)}
     audit(db, action='instance_updated', resource_type='instance', actor_user_id=s.user_id, resource_id=inst.id, instance_id=inst.id, before=before, after=after)
