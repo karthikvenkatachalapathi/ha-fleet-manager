@@ -7,7 +7,7 @@ from datetime import timedelta
 from datetime import datetime, timezone
 from typing import Any, Callable
 
-from sqlalchemy import inspect, text
+from sqlalchemy import inspect, inspect as sa_inspect, text, update as sql_update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -163,6 +163,10 @@ def reconcile_operation(db: Session, op: Operation, *, adapter=None, now_value: 
     if op.status not in ACTIVE_STATUSES and not (op.status in {'outcome_unknown', 'action_required'} and op.kind in {'update_install', 'update_skip'}):
         return op
     previous_status = op.status
+    # Status as last committed/flushed to the row (a caller's unflushed change is not yet visible to other writers).
+    # Flushing here would hold the writer lock across the HA call below, which this module avoids.
+    _hist = sa_inspect(op).attrs.status.history
+    expected_status = _hist.deleted[0] if _hist.deleted else previous_status
     verified = False
     error = None
     try:
@@ -256,13 +260,24 @@ def reconcile_operation(db: Session, op: Operation, *, adapter=None, now_value: 
             raise RuntimeError('no safe verification route')
     except Exception as exc:
         error = type(exc).__name__
-    if verified:
+    repairs = []
+    if verified and op.kind == 'update_install':
         # Read restart evidence before changing status, even when the cached update
         # row was deleted. Missing/malformed evidence never releases a known hold.
-        repairs = []
-        if op.kind == 'update_install':
-            from .automation import _restart_repair_issues
-            repairs = _restart_repair_issues(adapter)
+        # Done before the fence below so no writer lock is held across this HA call.
+        from .automation import _restart_repair_issues
+        repairs = _restart_repair_issues(adapter)
+    # Fence: the HA call above can be slow. If another writer moved this operation meanwhile, its
+    # transition wins; never overwrite it with a verdict based on the older status. The no-op UPDATE
+    # is a compare-and-set that also takes the write lock, so the check and our writes cannot interleave.
+    claimed = db.execute(
+        sql_update(Operation).where(Operation.id == op.id, Operation.status == expected_status).values(updated_at=Operation.updated_at)
+        .execution_options(synchronize_session=False)
+    ).rowcount
+    if not claimed:
+        db.refresh(op)
+        return op
+    if verified:
         op.error_code = None; op.error_message = None
         if op.kind == 'update_install' and repairs is None:
             deadline = aware_utc(op.deadline_at)
