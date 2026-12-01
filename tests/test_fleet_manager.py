@@ -834,7 +834,7 @@ def test_websocket_uses_certifi_ca_bundle_for_https_instances(monkeypatch):
         ])
         def __enter__(self): return self
         def __exit__(self, *args): return False
-        def recv(self): return next(self.replies)
+        def recv(self, timeout=None): return next(self.replies)  # real websockets.sync recv accepts timeout
         def send(self, _payload): pass
 
     def fake_connect(url, **kwargs):

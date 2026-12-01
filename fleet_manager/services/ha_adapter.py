@@ -131,18 +131,19 @@ class HomeAssistantAdapter:
         ssl_context = ssl.create_default_context(cafile=certifi.where()) if scheme == 'wss' else None
         connection = connect(url, open_timeout=timeout, close_timeout=2, proxy=None, ssl=ssl_context) if ssl_context is not None else connect(url, open_timeout=timeout, close_timeout=2, proxy=None)
         with connection as ws:
-            hello = json.loads(ws.recv())
+            # Bound every receive: a home that accepts the socket then goes silent must not hang the caller.
+            hello = json.loads(ws.recv(timeout=timeout))
             if hello.get('type') != 'auth_required':
                 raise RuntimeError('Unexpected Home Assistant websocket handshake')
             ws.send(json.dumps({'type': 'auth', 'access_token': self.token}))
-            auth = json.loads(ws.recv())
+            auth = json.loads(ws.recv(timeout=timeout))
             if auth.get('type') != 'auth_ok':
                 raise PermissionError('Home Assistant websocket authentication failed')
             command = {'id': 1, 'type': command_type}
             if payload:
                 command.update(payload)
             ws.send(json.dumps(command))
-            result = json.loads(ws.recv())
+            result = json.loads(ws.recv(timeout=timeout))
             if not result.get('success'):
                 raise RuntimeError((result.get('error') or {}).get('message') or f'{command_type} failed')
             return result.get('result')
