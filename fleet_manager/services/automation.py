@@ -284,31 +284,65 @@ def append_vault_update_log(title: str, lines: list[str]) -> None:
         f.write(entry)
 
 
+RELEASE_MAX_REDIRECTS = 4
+
+
 def _public_release_url(url: str | None) -> bool:
+    """True only for http(s) URLs whose host resolves exclusively to globally routable addresses.
+    The URL comes from HA state attributes, so a compromised or misconfigured home must not be able to
+    aim this fetch (and the stored/returned body) at loopback, LAN, link-local or metadata services."""
+    import ipaddress
+    import socket
     if not url:
         return False
-    p = urlparse(url)
-    if p.scheme not in {'http', 'https'} or not p.hostname:
+    try:
+        p = urlparse(url)
+        host = (p.hostname or '').lower()
+        if p.scheme not in {'http', 'https'} or not host or p.username or p.password:
+            return False
+        if host == 'localhost' or host.endswith(('.local', '.localhost', '.internal', '.lan')):
+            return False
+        try:
+            addrs = [ipaddress.ip_address(host)]
+        except ValueError:
+            addrs = [ipaddress.ip_address(info[4][0].split('%')[0])
+                     for info in socket.getaddrinfo(host, p.port or (443 if p.scheme == 'https' else 80), proto=socket.IPPROTO_TCP)]
+        return bool(addrs) and all(a.is_global for a in addrs)
+    except (ValueError, OSError):
         return False
-    host = p.hostname.lower()
-    if host in {'localhost'} or host.endswith('.local'):
-        return False
-    return True
 
 
 def fetch_release_notes(url: str | None) -> tuple[str | None, str | None]:
+    """Fetch release notes with every hop validated: redirects are followed manually (so each Location is
+    re-checked), the hop count is bounded, and the body is streamed and cut at MAX_RELEASE_BYTES.
+    Known limit: DNS is resolved again by the HTTP client at connect time, so a rebinding DNS server can
+    still answer differently; closing that needs connecting to the validated IP."""
+    from urllib.parse import urljoin
     if not _public_release_url(url):
         return None, 'missing_or_non_public_release_url'
     try:
-        with httpx.Client(follow_redirects=True, timeout=20, trust_env=False, headers={'User-Agent': 'HomeAssistantFleetManager/automation'}) as client:
-            assert url is not None
-            r = client.get(url)
-            r.raise_for_status()
-            text = r.text[:MAX_RELEASE_BYTES]
-            text = re.sub(r'<(script|style|iframe|object|embed)[\s\S]*?</\1>', '', text, flags=re.I)
-            text = re.sub(r'<[^>]+>', ' ', text)
-            text = re.sub(r'\s+', ' ', text).strip()
-            return text[:50000], None
+        current = url
+        with httpx.Client(follow_redirects=False, timeout=20, trust_env=False, headers={'User-Agent': 'HomeAssistantFleetManager/automation'}) as client:
+            for _hop in range(RELEASE_MAX_REDIRECTS + 1):
+                assert current is not None
+                with client.stream('GET', current) as r:
+                    if r.is_redirect and r.headers.get('location'):
+                        current = urljoin(current, r.headers['location'])
+                        if not _public_release_url(current):
+                            return None, 'missing_or_non_public_release_url'
+                        continue
+                    r.raise_for_status()
+                    raw = bytearray()
+                    for chunk in r.iter_bytes():
+                        raw += chunk
+                        if len(raw) >= MAX_RELEASE_BYTES:
+                            break
+                    text = bytes(raw[:MAX_RELEASE_BYTES]).decode(r.encoding or 'utf-8', errors='replace')
+                text = re.sub(r'<(script|style|iframe|object|embed)[\s\S]*?</\1>', '', text, flags=re.I)
+                text = re.sub(r'<[^>]+>', ' ', text)
+                text = re.sub(r'\s+', ' ', text).strip()
+                return text[:50000], None
+            return None, 'release_fetch_failed:TooManyRedirects'
     except Exception as exc:
         return None, f'release_fetch_failed:{type(exc).__name__}'
 
