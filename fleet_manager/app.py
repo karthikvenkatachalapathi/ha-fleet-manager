@@ -1339,7 +1339,11 @@ def install_single_update(update_id:int, s=Depends(csrf), db: Session = Depends(
     if upd.installation_state != 'available':
         raise HTTPException(422,'Update is not pending')
     require_hard_manual_confirmation(s, db, [upd], bool(data and data.confirm))
-    op=install_update(db, inst, upd, actor=f'user:{s.user.email}')
+    try:
+        op=install_update(db, inst, upd, actor=f'user:{s.user.email}')
+    except OperationBlocked as exc:
+        db.rollback()
+        raise HTTPException(409, 'Another operation is active or unresolved for this instance; verify Home Assistant before updating') from exc
     db.commit(); return {'ok': op.status in {'succeeded','accepted','action_required'}, 'status': op.status, 'state': op.state, 'operation_id': op.id, 'update': serialize_update(upd), 'details': _safe(json.loads(op.details_json or '{}'))}
 
 @app.post('/api/updates/bulk', status_code=202)
@@ -1455,7 +1459,11 @@ def retry_operation(operation_id:int, s=Depends(csrf), db: Session = Depends(get
     update = db.get(UpdateRecord, details.get('update_id'))
     if not update:
         raise HTTPException(422, 'Retry target update no longer exists')
-    result = install_update(db, inst, update, actor=f'user:{s.user.email}') if op.kind == 'update_install' else skip_update(db, inst, update, actor=f'user:{s.user.email}')
+    try:
+        result = install_update(db, inst, update, actor=f'user:{s.user.email}') if op.kind == 'update_install' else skip_update(db, inst, update, actor=f'user:{s.user.email}')
+    except OperationBlocked as exc:
+        db.rollback()
+        raise HTTPException(409, 'Another operation is active or unresolved for this instance; verify Home Assistant before retrying') from exc
     audit(db, action='operation_retried', resource_type='operation', actor_user_id=s.user_id, resource_id=op.id, instance_id=inst.id, metadata={'operation_id': op.id})
     db.commit()
     return {'ok': result.status in {'succeeded','accepted','action_required'}, 'status':result.status, 'state':result.state, 'operation_id':result.id, 'recovery':result.recovery_action}

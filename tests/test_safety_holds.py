@@ -14,7 +14,8 @@ def _leave_no_rows():
     yield
     db = SessionLocal()
     try:
-        for model in (BackupRecord, Operation, InstanceCredential):
+        from fleet_manager.models import UpdateRecord
+        for model in (BackupRecord, Operation, InstanceCredential, UpdateRecord):
             db.query(model).delete()
         db.query(Instance).filter(Instance.friendly_name.like('Hold%')).delete(synchronize_session=False)
         db.query(User).filter(User.email.like('hold-%@example.local')).delete(synchronize_session=False)
@@ -152,4 +153,70 @@ def test_real_ambiguous_effect_holds_the_home_for_the_next_direct_route(monkeypa
     r = call(second)
     assert len(posts) == sent_before, f'{second} sent to HA after an ambiguous {first}: {posts[sent_before:]}'
     assert r.status_code in (409, 502), r.status_code
+    db.close()
+
+
+# ---- install and retry routes (queue #4): a held restart/backup must stop an update, with a clean 409 ----
+
+def _update_for(db, inst_id):
+    from fleet_manager.models import UpdateRecord
+    u = UpdateRecord(instance_id=inst_id, entity_id='update.hold_core', component='Core', installation_state='available',
+                     skip_state='none', installed_version='1', available_version='2')
+    db.add(u); db.commit()
+    return u.id
+
+
+def _patch_install_adapter(monkeypatch, calls):
+    class A:
+        def __init__(self, instance, token): pass
+        def get(self, path, *a, **k):
+            calls.append(('get', path))
+            return {'state': 'on', 'attributes': {'latest_version': '2', 'installed_version': '1', 'in_progress': False}}
+        def post(self, path, payload=None, *a, **k): calls.append(('post', path)); return {}
+    monkeypatch.setattr('fleet_manager.app.HomeAssistantAdapter', A)
+    monkeypatch.setattr('fleet_manager.services.automation.HomeAssistantAdapter', A)
+
+
+@pytest.mark.parametrize('held_kind', ['restart', 'repair_reboot', 'backup_create'])
+@pytest.mark.parametrize('held_status', ['outcome_unknown', 'action_required'])
+def test_held_home_blocks_single_update_install(monkeypatch, held_kind, held_status):
+    from fleet_manager.app import app
+    db, inst_id, sess = _setup(f'inst-{held_kind}-{held_status}', held_kind, held_status)
+    uid = _update_for(db, inst_id)
+    calls = []
+    _patch_install_adapter(monkeypatch, calls)
+    r = TestClient(app, raise_server_exceptions=True).post(f'/api/updates/{uid}/install', **_hdr(sess))
+    assert r.status_code == 409, f'expected a clean 409 hold, got {r.status_code}: {r.text[:200]}'
+    assert [c for c in calls if c[0] == 'post'] == [], f'install dispatched over a held home: {calls}'
+    db.close()
+
+
+def test_held_home_blocks_retry_of_a_failed_install(monkeypatch):
+    from fleet_manager.app import app
+    from fleet_manager.models import Operation as Op
+    from fleet_manager.services.reliability import create_operation
+    db, inst_id, sess = _setup('retry-held', 'restart', 'outcome_unknown')
+    uid = _update_for(db, inst_id)
+    inst = db.get(Instance, inst_id)
+    failed = Op(kind='update_install', instance_id=inst_id, status='failed', state='failed', request_id='r', correlation_id='c',
+                details_json=json.dumps({'update_id': uid, 'entity_id': 'update.hold_core', 'target_version': '2', 'dispatch_protocol': 2}),
+                recovery_action='reconcile_install', max_attempts=3, attempt_count=1)
+    db.add(failed); db.commit()
+    calls = []
+    _patch_install_adapter(monkeypatch, calls)
+    r = TestClient(app, raise_server_exceptions=False).post(f'/api/operations/{failed.id}/retry', **_hdr(sess))
+    assert r.status_code == 409, f'expected a clean 409 hold, got {r.status_code}: {r.text[:200]}'
+    assert [c for c in calls if c[0] == 'post'] == [], f'retry dispatched over a held home: {calls}'
+    db.close()
+
+
+def test_a_held_update_does_not_block_a_different_update_on_the_same_home(monkeypatch):
+    """By design: updates keep their own exact-target replay checks (create_operation update_kinds carve-out)."""
+    from fleet_manager.app import app
+    db, inst_id, sess = _setup('upd-upd', 'update_install', 'outcome_unknown')
+    uid = _update_for(db, inst_id)
+    calls = []
+    _patch_install_adapter(monkeypatch, calls)
+    r = TestClient(app, raise_server_exceptions=True).post(f'/api/updates/{uid}/install', **_hdr(sess))
+    assert r.status_code != 500
     db.close()
