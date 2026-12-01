@@ -28,7 +28,7 @@ from .services.audit import audit
 from .services.credentials import CredentialService
 from .services.ha_adapter import HomeAssistantAdapter, persist_instance_health, sync_updates, validate_instance_url
 from .services.automation import create_instance_backup, install_update, load_auto_policy, monitor_and_act, review_update_for_auto, skip_update, update_matches_stack
-from .services.reliability import OperationBlocked, create_operation, migrate_operation_columns, public_error_message, reconcile_operation, reconcile_startup, safe_append_diagnostic, safe_exception_message, _safe
+from .services.reliability import OperationBlocked, UNRESOLVED_HOLD_STATUSES, create_operation, migrate_operation_columns, public_error_message, reconcile_operation, reconcile_startup, safe_append_diagnostic, safe_exception_message, _safe
 
 app = FastAPI(title='Home Assistant Fleet Manager', version='0.1.0')
 app.add_middleware(GZipMiddleware, minimum_size=1024)
@@ -1104,6 +1104,39 @@ def operations(s=Depends(current_session), db: Session = Depends(get_db)):
                      'attempt_count':o.attempt_count,'max_attempts':o.max_attempts,
                      'details':_safe(json.loads(o.details_json or '{}'))})
     return rows
+
+class OperationResolveIn(BaseModel):
+    resolution: str
+    note: str
+
+HOLD_RESOLUTIONS = {'verified_succeeded': 'succeeded', 'verified_failed': 'failed', 'dismissed': 'failed'}
+
+@app.post('/api/operations/{operation_id}/resolve')
+def resolve_operation_hold(operation_id:int, data: OperationResolveIn, s=Depends(csrf), db: Session = Depends(get_db)):
+    """Operator closes an unresolved (ambiguous) operation after checking Home Assistant themselves.
+    Never contacts HA: the operator is asserting what they verified. Admin only, note required, audited."""
+    require_permission(s, 'manage_application_settings')
+    note = (data.note or '').strip()
+    if data.resolution not in HOLD_RESOLUTIONS:
+        raise HTTPException(422, 'resolution must be one of: ' + ', '.join(sorted(HOLD_RESOLUTIONS)))
+    if not note:
+        raise HTTPException(422, 'A note describing what you verified is required')
+    op = db.get(Operation, operation_id)
+    if not op:
+        raise HTTPException(404, 'Operation not found')
+    if op.status not in UNRESOLVED_HOLD_STATUSES:
+        raise HTTPException(409, f'Only unresolved operations can be cleared; this one is {op.status}')
+    before = op.status
+    op.status = HOLD_RESOLUTIONS[data.resolution]
+    op.state = f'Resolved by operator ({data.resolution})'
+    op.ended_at = now()
+    op.error_code = None if op.status == 'succeeded' else 'operator_resolved'
+    op.error_message = None if op.status == 'succeeded' else safe_exception_message(Exception(note[:300]))
+    audit(db, action='operation_hold_resolved', resource_type='operation', actor_user_id=s.user_id, resource_id=str(op.id),
+          instance_id=op.instance_id, request_id=op.request_id, before={'status': before},
+          after={'status': op.status}, metadata={'resolution': data.resolution, 'note': note[:500], 'kind': op.kind})
+    db.commit()
+    return {'ok': True, 'operation_id': op.id, 'status': op.status, 'state': op.state}
 
 @app.post('/api/operations/{operation_id}/retry')
 def retry_operation(operation_id:int, s=Depends(csrf), db: Session = Depends(get_db)):
