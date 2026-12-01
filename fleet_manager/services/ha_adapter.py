@@ -70,6 +70,10 @@ def risk_for(category: str, title: str, breaking: bool) -> tuple[str,bool,bool,s
         return 'high', True, False, 'approval_required', f'{category} or infrastructure-sensitive component requires approval'
     return 'low', False, False, 'eligible_manual_plan', 'Eligible for manual deployment plan or scoped automation policy'
 
+class RebootOutcomeUnknown(RuntimeError):
+    """The reboot request may or may not have reached the host; never re-send automatically."""
+
+
 class HomeAssistantAdapter:
     def __init__(self, instance: Instance, token: str):
         self.instance=instance
@@ -164,9 +168,14 @@ class HomeAssistantAdapter:
                 response = self.supervisor_post(endpoint, {}) if supervisor else self.post(endpoint, {})
                 attempts.append({'endpoint': endpoint, 'ok': True})
                 return {'ok': True, 'endpoint': endpoint, 'response': response, 'attempts': attempts}
+            except httpx.HTTPStatusError as exc:
+                # A definite HTTP rejection means the host did not act on this endpoint; trying the next one is safe.
+                attempts.append({'endpoint': endpoint, 'ok': False, 'error': type(exc).__name__, 'status': exc.response.status_code})
             except Exception as exc:
-                attempts.append({'endpoint': endpoint, 'ok': False, 'error': type(exc).__name__, 'message': str(exc)[:240]})
-        raise RuntimeError('Host reboot failed via all known Home Assistant/Supervisor endpoints: ' + json.dumps(attempts))
+                # Timeout, reset or closed connection: the host may already be rebooting. Never re-send.
+                attempts.append({'endpoint': endpoint, 'ok': False, 'error': type(exc).__name__, 'ambiguous': True})
+                raise RebootOutcomeUnknown('Host reboot outcome is unknown; not retrying: ' + json.dumps(attempts)) from exc
+        raise RuntimeError('Host reboot rejected by all known Home Assistant/Supervisor endpoints: ' + json.dumps(attempts))
 
     def list_repairs(self) -> list[dict]:
         result = self.websocket_command('repairs/list_issues') or {}
