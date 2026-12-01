@@ -44,3 +44,9 @@
 @media (max-width:420px){.mobileFilterControls{grid-template-columns:minmax(0,1fr)}}
 @media (min-width:761px){.mobileFilters{grid-column:span 4}.mobileFilterControls{display:flex;gap:8px}.mobileFilters summary{display:none}.mobileFilters>div{display:flex!important}.page{min-width:0}}
 @media (prefers-reduced-motion:reduce){*{scroll-behavior:auto!important}}
+
+.attnBanner{margin:0 0 12px;border:1px solid var(--line);border-left-width:5px;border-radius:10px;background:var(--panel)}
+.attnBanner.attn-high{border-left-color:#d93025}.attnBanner.attn-medium{border-left-color:var(--amber)}.attnBanner.attn-low{border-left-color:var(--accent)}
+.attnHead{display:flex;width:100%;justify-content:space-between;align-items:center;gap:10px;padding:10px 14px;background:none;border:0;color:var(--text);font:inherit;cursor:pointer;text-align:left;min-height:44px}
+.attnList{list-style:none;margin:0;padding:0 8px 8px}.attnList li{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:8px;border-top:1px solid var(--line)}
+.attnList li>div{min-width:0}.attnList li.attn-high>div>b::before{content:"\25CF ";color:#d93025}.attnList li.attn-medium>div>b::before{content:"\25CF ";color:var(--amber)}.attnList li.attn-low>div>b::before{content:"\25CF ";color:var(--accent)}

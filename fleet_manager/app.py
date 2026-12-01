@@ -30,8 +30,8 @@ from .services.audit import audit
 from .services.credentials import CredentialService
 from .services.secret_settings import decrypt_secret_fields, encrypt_existing_secret_settings, encrypt_secret_fields
 from .services.ha_adapter import HomeAssistantAdapter, home_budget, persist_instance_health, sync_updates, validate_instance_url
-from .services.automation import create_instance_backup, install_update, load_auto_policy, monitor_and_act, review_update_for_auto, skip_update, update_matches_stack
-from .services.reliability import OperationBlocked, UNRESOLVED_HOLD_STATUSES, create_operation, migrate_operation_columns, public_error_message, reconcile_operation, reconcile_startup, safe_append_diagnostic, safe_exception_message, _safe
+from .services.automation import create_instance_backup, install_update, load_auto_policy, monitor_and_act, review_update_for_auto, skip_update, update_matches_stack, create_notification
+from .services.reliability import OperationBlocked, UNRESOLVED_HOLD_STATUSES, create_operation, migrate_operation_columns, public_error_message, reconcile_operation, reconcile_startup, safe_append_diagnostic, safe_exception_message, _safe, aware_utc
 
 app = FastAPI(title='Home Assistant Fleet Manager', version='0.1.0')
 app.add_middleware(GZipMiddleware, minimum_size=1024)
@@ -840,6 +840,69 @@ def oidc_callback(request: Request, code: str | None = None, state: str | None =
     redirect.set_cookie(SESSION_COOKIE, sess.id, httponly=True, samesite='lax', secure=request.url.scheme == 'https', max_age=43200)
     redirect.delete_cookie('hafm_oidc_state')
     return redirect
+LEGACY_HOLD_WINDOW = timedelta(days=14)
+SEVERITY_RANK = {'high': 0, 'medium': 1, 'low': 2}
+
+
+def build_attention(db: Session, session) -> list[dict]:
+    """What needs a human right now, per home, from the database only (no Home Assistant calls).
+    Old legacy holds (pre-durable-dispatch, months old) are history, not today's work, so they are excluded;
+    durable holds never age out until someone resolves them."""
+    current = now()
+    homes = {i.id: i for i in db.query(Instance).all()}
+    items: list[dict] = []
+
+    def add(kind, severity, title, detail, page, count=1, instance_id=None, key=''):
+        items.append({'id': f'{kind}:{instance_id or "fleet"}{key}', 'kind': kind, 'severity': severity, 'title': title,
+                      'detail': detail, 'page': page, 'count': int(count), 'instance_id': instance_id})
+
+    for i in homes.values():
+        if i.connectivity_state not in (None, 'online', 'restarting', 'unknown'):
+            add('offline', 'high', f'{i.friendly_name} is unreachable', 'Fleet Manager cannot reach this home. Check the connection or token.', 'Settings', instance_id=i.id)
+        elif i.health_state in ('warning', 'critical'):
+            add('unhealthy', 'high' if i.health_state == 'critical' else 'medium', f'{i.friendly_name} reports {i.health_state} health',
+                'Open the instance to see why.', 'Settings', instance_id=i.id)
+        if i.backup_compliance_state not in (None, 'current'):
+            add('backup', 'low', f'{i.friendly_name} has no current backup', f'Backup status: {i.backup_compliance_state}.', 'Settings', instance_id=i.id)
+
+    review: dict[int, int] = {}
+    plain: dict[int, int] = {}
+    for u in db.query(UpdateRecord).filter(UpdateRecord.installation_state == 'available', UpdateRecord.skip_state != 'skipped').all():
+        snooze = aware_utc(u.snooze_until)
+        if snooze and snooze > current:
+            continue
+        bucket = review if (u.breaking_state or u.manual_action_required or u.approval_state == 'required') else plain
+        bucket[u.instance_id] = bucket.get(u.instance_id, 0) + 1
+    for iid, n in review.items():
+        name = homes[iid].friendly_name if iid in homes else 'A home'
+        add('updates_review', 'high', f'{n} update{"s" if n != 1 else ""} need your review on {name}',
+            'Breaking changes, manual steps or required approval.', 'Updates', n, iid)
+    for iid, n in plain.items():
+        name = homes[iid].friendly_name if iid in homes else 'A home'
+        add('updates_available', 'low', f'{n} update{"s" if n != 1 else ""} available on {name}', 'No special handling flagged.', 'Updates', n, iid)
+
+    held: dict[int, int] = {}
+    for op in db.query(Operation).filter(Operation.status.in_(UNRESOLVED_HOLD_STATUSES)).all():
+        deadline = aware_utc(op.deadline_at)
+        durable = (json.loads(op.details_json or '{}') or {}).get('dispatch_protocol') == 2 if op.details_json else False
+        if not durable and (deadline is None or deadline < current - LEGACY_HOLD_WINDOW):
+            continue
+        held[op.instance_id] = held.get(op.instance_id, 0) + 1
+    for iid, n in held.items():
+        name = homes[iid].friendly_name if iid in homes else 'A home'
+        add('held_operations', 'high', f'{n} action{"s" if n != 1 else ""} on {name} could not be confirmed',
+            'Verify the home, then resolve the hold before retrying.', 'Recent activity', n, iid)
+
+    items.sort(key=lambda x: (SEVERITY_RANK[x['severity']], x['id']))
+    return items
+
+
+@app.get('/api/attention')
+def attention(s=Depends(current_session), db: Session = Depends(get_db)):
+    require_permission(s, 'view_updates')
+    return {'items': build_attention(db, s)}
+
+
 @app.get('/api/dashboard')
 def dashboard(s=Depends(current_session), db: Session = Depends(get_db)):
     instances=db.query(Instance).all(); updates=db.query(UpdateRecord).filter(UpdateRecord.installation_state=='available', UpdateRecord.skip_state!='skipped').all(); ops=db.query(Operation).order_by(Operation.id.desc()).limit(20).all()
