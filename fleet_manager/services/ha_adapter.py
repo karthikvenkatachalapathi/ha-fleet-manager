@@ -169,8 +169,11 @@ class HomeAssistantAdapter:
                 attempts.append({'endpoint': endpoint, 'ok': True})
                 return {'ok': True, 'endpoint': endpoint, 'response': response, 'attempts': attempts}
             except httpx.HTTPStatusError as exc:
-                # A definite HTTP rejection means the host did not act on this endpoint; trying the next one is safe.
+                # Only "endpoint does not exist" is a definite non-action. Other statuses (5xx from a proxy or a
+                # host that is already going down) are ambiguous and must not trigger another reboot request.
                 attempts.append({'endpoint': endpoint, 'ok': False, 'error': type(exc).__name__, 'status': exc.response.status_code})
+                if exc.response.status_code not in (404, 405):
+                    raise RebootOutcomeUnknown('Host reboot outcome is unknown; not retrying: ' + json.dumps(attempts)) from exc
             except Exception as exc:
                 # Timeout, reset or closed connection: the host may already be rebooting. Never re-send.
                 attempts.append({'endpoint': endpoint, 'ok': False, 'error': type(exc).__name__, 'ambiguous': True})

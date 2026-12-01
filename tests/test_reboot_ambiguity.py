@@ -48,3 +48,17 @@ def test_definite_rejection_may_try_next_endpoint(monkeypatch):
     adapter, calls, Resp = _adapter(monkeypatch, [Rej()])
     result = adapter.host_reboot()
     assert len(calls) == 2 and result['ok'] is True
+
+
+@pytest.mark.parametrize('status', [500, 502, 504])
+def test_server_error_is_ambiguous_and_not_retried(monkeypatch, status):
+    class Err:
+        status_code = status
+        text = ''
+        def raise_for_status(self):
+            raise httpx.HTTPStatusError('e', request=httpx.Request('POST', 'http://x'), response=httpx.Response(status))
+        def json(self): return {}
+    adapter, calls, _ = _adapter(monkeypatch, [Err()])
+    with pytest.raises(Exception):
+        adapter.host_reboot()
+    assert len(calls) == 1
