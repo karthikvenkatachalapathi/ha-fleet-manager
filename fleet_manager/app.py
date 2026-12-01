@@ -1284,14 +1284,21 @@ def update_schedule(schedule_id:int, data: ScheduleIn, s=Depends(csrf), db: Sess
     audit(db, action='schedule_updated', resource_type='schedule', actor_user_id=s.user_id, resource_id=sched.id, before=before, after=after)
     db.commit(); return {'id':sched.id,**after}
 
+# Keys the generic policy routes may read or write. oidc_settings and notification_settings hold secrets
+# and have dedicated routes that redact them and check stricter permissions; nothing else may be invented.
+GENERIC_POLICY_KEYS = {'auto_update_policy'}
+
+
 @app.get('/api/policies')
 def policies(s=Depends(current_session), db: Session = Depends(get_db)):
     require_permission(s,'modify_update_policies')
-    return [{'id':p.id,'key':p.key,'value':json.loads(p.value_json or '{}'),'description':p.description,'updated_at':p.updated_at.isoformat()} for p in db.query(PolicySetting).order_by(PolicySetting.key).all()]
+    return [{'id':p.id,'key':p.key,'value':json.loads(p.value_json or '{}'),'description':p.description,'updated_at':p.updated_at.isoformat()} for p in db.query(PolicySetting).filter(PolicySetting.key.in_(GENERIC_POLICY_KEYS)).order_by(PolicySetting.key).all()]
 
 @app.put('/api/policies/{key}')
 def put_policy(key:str, data: PolicyIn, s=Depends(csrf), db: Session = Depends(get_db)):
     require_permission(s,'modify_update_policies')
+    if key not in GENERIC_POLICY_KEYS:
+        raise HTTPException(404, 'Unknown policy; use its dedicated settings route')
     p=db.query(PolicySetting).filter_by(key=key).one_or_none()
     if not p:
         p=PolicySetting(key=key); db.add(p)
