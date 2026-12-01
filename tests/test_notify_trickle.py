@@ -80,3 +80,21 @@ def test_a_silent_smtp_server_cannot_hold_the_sender(monkeypatch):
     elapsed = time.monotonic() - start
     stop.set(); srv.close()
     assert elapsed < 6, f'a trickling SMTP server held the sender for {elapsed:.1f}s'
+
+
+def test_the_test_notification_route_helper_is_also_capped(trickler, monkeypatch):
+    from fleet_manager.app import send_test_notification
+    monkeypatch.setattr(automation, 'NOTIFY_SEND_TOTAL_SECONDS', 2, raising=False)
+    start = time.monotonic()
+    with pytest.raises(Exception):
+        send_test_notification('ntfy', {'ntfy_url': f'http://127.0.0.1:{trickler}', 'ntfy_topic': 't'})
+    assert time.monotonic() - start < 6, 'the test-notification helper held the request on a trickling server'
+
+
+def test_missing_fields_still_give_a_422_naming_the_field():
+    from fastapi import HTTPException
+    from fleet_manager.app import send_test_notification
+    for channel, cfg, word in [('ntfy', {}, 'topic'), ('pushover', {}, 'Pushover'), ('telegram', {}, 'Telegram'), ('email', {}, 'email_to'), ('sms', {}, 'Channel')]:
+        with pytest.raises(HTTPException) as e:
+            send_test_notification(channel, cfg)
+        assert e.value.status_code == 422 and word in e.value.detail, (channel, e.value.detail)

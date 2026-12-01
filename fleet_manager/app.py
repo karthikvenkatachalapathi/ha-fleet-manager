@@ -510,46 +510,18 @@ def merged_notification_settings(saved: dict, incoming: NotificationSettingsIn |
     return value
 
 def send_test_notification(channel: str, cfg: dict) -> dict:
+    """Uses the same senders as real alerts, so the wall-clock cap and the field checks live in one place."""
+    from .services import automation as _auto
     channel = (channel or '').strip().lower()
-    title = 'Home Assistant Fleet Manager test notification'
-    body = 'This is a test notification from Home Assistant Fleet Manager.'
-    if channel == 'ntfy':
-        url = (cfg.get('ntfy_url') or 'https://ntfy.sh').rstrip('/')
-        topic = (cfg.get('ntfy_topic') or '').strip('/')
-        if not topic: raise HTTPException(422, 'ntfy topic is required')
-        headers = {'Title': title}
-        if cfg.get('ntfy_token'): headers['Authorization'] = f"Bearer {cfg['ntfy_token']}"
-        with httpx.Client(timeout=15, trust_env=False) as client:
-            r = client.post(f'{url}/{topic}', content=body.encode(), headers=headers)
-            r.raise_for_status()
-        return {'ok': True, 'channel': channel}
-    if channel == 'pushover':
-        if not cfg.get('pushover_user_key') or not cfg.get('pushover_app_token'):
-            raise HTTPException(422, 'Pushover user key and application token are required')
-        with httpx.Client(timeout=15, trust_env=False) as client:
-            r = client.post('https://api.pushover.net/1/messages.json', data={'token': cfg['pushover_app_token'], 'user': cfg['pushover_user_key'], 'title': title, 'message': body})
-            r.raise_for_status()
-        return {'ok': True, 'channel': channel}
-    if channel == 'telegram':
-        if not cfg.get('telegram_bot_token') or not cfg.get('telegram_chat_id'):
-            raise HTTPException(422, 'Telegram bot token and chat ID are required')
-        url = f"https://api.telegram.org/bot{cfg['telegram_bot_token']}/sendMessage"
-        with httpx.Client(timeout=15, trust_env=False) as client:
-            r = client.post(url, json={'chat_id': cfg['telegram_chat_id'], 'text': f'{title}\n\n{body}'})
-            r.raise_for_status()
-        return {'ok': True, 'channel': channel}
-    if channel == 'email':
-        for key in ['email_to','email_from','smtp_host']:
-            if not cfg.get(key): raise HTTPException(422, f'{key} is required')
-        msg = EmailMessage(); msg['Subject'] = title; msg['From'] = cfg['email_from']; msg['To'] = cfg['email_to']; msg.set_content(body)
-        port = int(cfg.get('smtp_port') or 587)
-        with smtplib.SMTP(cfg['smtp_host'], port, timeout=15) as smtp:
-            smtp.starttls()
-            if cfg.get('smtp_username') or cfg.get('smtp_password'):
-                smtp.login(cfg.get('smtp_username') or '', cfg.get('smtp_password') or '')
-            smtp.send_message(msg)
-        return {'ok': True, 'channel': channel}
-    raise HTTPException(422, 'Channel must be ntfy, pushover, email, or telegram')
+    senders = {'ntfy': _auto._send_ntfy, 'pushover': _auto._send_pushover, 'telegram': _auto._send_telegram, 'email': _auto._send_email}
+    if channel not in senders:
+        raise HTTPException(422, 'Channel must be ntfy, pushover, email, or telegram')
+    try:
+        senders[channel](cfg, 'Home Assistant Fleet Manager test notification',
+                         'This is a test notification from Home Assistant Fleet Manager.')
+    except ValueError as exc:   # a required field is missing: the sender names it
+        raise HTTPException(422, str(exc)[:200]) from exc
+    return {'ok': True, 'channel': channel}
 
 def oidc_discovery(issuer_url: str) -> dict:
     issuer = issuer_url.rstrip('/')
