@@ -241,3 +241,21 @@ class ApiToken(Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class DeletedInstanceArchive(Base):
+    """Secret-free record of a deleted home's operations and backups, kept 30 days (Karthik, 2026-12-01).
+    Deliberately has no foreign key to instances: the instance row is gone. Free-text and details fields
+    are never copied (that is where secrets hide)."""
+    __tablename__ = 'deleted_instance_archives'
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    original_instance_id: Mapped[int] = mapped_column(Integer, index=True)
+    friendly_name: Mapped[str] = mapped_column(String(160))
+    url_host: Mapped[str] = mapped_column(String(300))
+    deleted_by_user_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    deleted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    operations_total: Mapped[int] = mapped_column(Integer, default=0)
+    backups_total: Mapped[int] = mapped_column(Integer, default=0)
+    operations_json: Mapped[str] = mapped_column(Text, default='[]')
+    backups_json: Mapped[str] = mapped_column(Text, default='[]')

@@ -11,9 +11,14 @@ from fleet_manager.models import AuditEvent, BackupRecord, Instance, InstanceCre
 from fleet_manager.services.reliability import create_operation, migrate_operation_columns
 
 
+_OPEN = []
+
+
 @pytest.fixture(autouse=True)
 def _clean():
     yield
+    while _OPEN:
+        _OPEN.pop().close()  # an open read transaction would block the cleanup below
     from fleet_manager.models import DeletedInstanceArchive
     db = SessionLocal()
     try:
@@ -51,7 +56,7 @@ def _session(db, role='admin', tag='a'):
 
 def _setup(**kw):
     Base.metadata.create_all(engine); migrate_operation_columns(engine)
-    db = SessionLocal()
+    db = SessionLocal(); _OPEN.append(db)
     inst_id = _make_home(db, **kw)
     auth = _session(db)
     return db, inst_id, auth

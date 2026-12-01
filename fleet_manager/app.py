@@ -22,13 +22,14 @@ from sqlalchemy import text
 from sqlalchemy import or_, update
 from sqlalchemy.orm import Session
 from .db import Base, engine, get_db, SessionLocal
-from .models import Approval, AuditEvent, BackupRecord, DeploymentPlan, Instance, InstanceCredential, JobRun, Notification, Operation, PolicySetting, Schedule, UpdateRecord, User, Session as AppSession, now
+from .models import DeletedInstanceArchive, Approval, AuditEvent, BackupRecord, DeploymentPlan, Instance, InstanceCredential, JobRun, Notification, Operation, PolicySetting, Schedule, UpdateRecord, User, Session as AppSession, now
 from . import settings
 from .settings import SESSION_COOKIE, CSRF_HEADER
 from .services.auth import PERMISSIONS, create_session, ensure_admin, ph, require_permission, validate_session, verify_password
 from .services.audit import audit
 from .services.credentials import CredentialService
 from .services.secret_settings import decrypt_secret_fields, encrypt_existing_secret_settings, encrypt_secret_fields
+from .services.archive import archive_instance, purge_expired_archives, serialize_archive
 from .services.ha_adapter import HomeAssistantAdapter, home_budget, persist_instance_health, sync_updates, validate_instance_url
 from .services.automation import create_instance_backup, install_update, load_auto_policy, monitor_and_act, review_update_for_auto, skip_update, update_matches_stack, create_notification
 from .services.reliability import OperationBlocked, UNRESOLVED_HOLD_STATUSES, create_operation, migrate_operation_columns, public_error_message, reconcile_operation, reconcile_startup, safe_append_diagnostic, safe_exception_message, _safe, aware_utc
@@ -214,6 +215,9 @@ def run_schedule_cycle():
             reconcile_startup(reconcile_db, adapter_factory=reconcile_adapter_factory)
         from .services.bulk import run_cycle
         run_cycle(SessionLocal)
+        with SessionLocal() as purge_db:
+            if purge_expired_archives(purge_db):
+                purge_db.commit()
         with SessionLocal() as db:
             sched_ids = [row.id for row in db.query(Schedule).filter(
                 Schedule.enabled == True, Schedule.kind.in_(['update_discovery', 'monitor_and_act'])).order_by(Schedule.id).all()]
@@ -985,6 +989,7 @@ def delete_instance(instance_id:int, s=Depends(csrf), db: Session = Depends(get_
     if not inst: raise HTTPException(404,'Instance not found')
     before={'name': inst.friendly_name, 'url_host': inst.url.split('//')[-1].split('/')[0]}
     evidence = _instance_delete_evidence(db, inst.id)
+    archive_instance(db, inst, deleted_by_user_id=s.user_id)
     db.query(Approval).filter_by(instance_id=inst.id).delete(synchronize_session=False)
     db.query(Notification).filter_by(instance_id=inst.id).delete(synchronize_session=False)
     db.query(BackupRecord).filter_by(instance_id=inst.id).delete(synchronize_session=False)
@@ -994,6 +999,13 @@ def delete_instance(instance_id:int, s=Depends(csrf), db: Session = Depends(get_
     db.delete(inst)
     audit(db, action='instance_deleted', resource_type='instance', actor_user_id=s.user_id, resource_id=instance_id, instance_id=instance_id, before=before, metadata=evidence)
     db.commit(); return {'ok': True, 'id': instance_id}
+
+@app.get('/api/deleted-instances')
+def list_deleted_instances(s=Depends(current_session), db: Session = Depends(get_db)):
+    require_permission(s, 'view_audit_history')
+    rows = db.query(DeletedInstanceArchive).order_by(DeletedInstanceArchive.deleted_at.desc()).limit(200).all()
+    return [serialize_archive(r) for r in rows]
+
 
 @app.post('/api/instances/{instance_id}/replace-credential')
 def replace_credential(instance_id:int, body:dict, s=Depends(csrf), db: Session = Depends(get_db)):
