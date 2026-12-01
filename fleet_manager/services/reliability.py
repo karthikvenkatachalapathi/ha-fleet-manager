@@ -357,13 +357,24 @@ def reconcile_operation(db: Session, op: Operation, *, adapter=None, now_value: 
 
 
 def reconcile_startup(db: Session, *, adapter_factory: Callable | None = None,
-                      stale_after_seconds: int = 300, now_value: datetime | None = None) -> dict:
+                      stale_after_seconds: int = 300, queued_grace_seconds: int = 60, now_value: datetime | None = None) -> dict:
     current = aware_utc(now_value or now())
     result = {'operations': 0, 'jobs': 0, 'diagnostics': []}
     for op in db.query(Operation).filter(Operation.status.in_(ACTIVE_STATUSES | {'outcome_unknown', 'action_required'})).all():
         if op.status not in ACTIVE_STATUSES and not current_terminal_hold(op, current):
             continue  # archived legacy terminal rows were never auto-reconciled
         result['operations'] += 1
+        if (op.status == 'queued' and durable_dispatch(op) and op.kind in {'restart', 'repair_restart', 'repair_reboot'}
+                and (aware_utc(op.updated_at) or current) <= current - timedelta(seconds=queued_grace_seconds)):
+            # The intent was committed but no send was ever confirmed (the process that owned the send is gone, or the
+            # response was lost). HA may or may not have received it, so hold it rather than imply a restart is
+            # underway or wait out the verification deadline. Never re-send. The grace window covers a live request
+            # whose send is still in flight, since this also runs on every scheduler cycle.
+            op.status = 'outcome_unknown'; op.state = 'outcome_unknown'; op.ended_at = current
+            op.error_code = 'dispatch_not_confirmed'
+            op.error_message = 'The request was recorded but its send was never confirmed; verify Home Assistant before retrying'
+            db.commit()
+            continue
         adapter = None
         if adapter_factory and op.instance_id:
             try: adapter = adapter_factory(op.instance_id)
