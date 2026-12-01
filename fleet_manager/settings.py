@@ -4,7 +4,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA_DIR = Path(os.environ.get('FLEET_MANAGER_DATA_DIR', ROOT / 'data'))
-DATA_DIR.mkdir(parents=True, exist_ok=True)
 DATABASE_URL = os.environ.get('DATABASE_URL', f"sqlite:///{DATA_DIR / 'fleet_manager.db'}")
 MASTER_ENCRYPTION_KEY = os.environ.get('MASTER_ENCRYPTION_KEY')
 SESSION_SECRET = os.environ.get('SESSION_SECRET')
@@ -13,6 +12,11 @@ ADMIN_EMAIL = os.environ.get('FLEET_ADMIN_EMAIL', 'admin@example.local')
 ADMIN_PASSWORD = os.environ.get('FLEET_ADMIN_PASSWORD')
 SESSION_COOKIE = 'hafm_session'
 CSRF_HEADER = 'x-csrf-token'
+
+def ensure_data_dir() -> Path:
+    """Create the data directory on demand (startup), never as an import side effect."""
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    return DATA_DIR
 
 def require_secret(name: str, value: str | None) -> str:
     if not value:

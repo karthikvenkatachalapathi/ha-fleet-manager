@@ -22,6 +22,7 @@ from sqlalchemy import or_, update
 from sqlalchemy.orm import Session
 from .db import Base, engine, get_db, SessionLocal
 from .models import Approval, AuditEvent, BackupRecord, DeploymentPlan, Instance, InstanceCredential, JobRun, Notification, Operation, PolicySetting, Schedule, UpdateRecord, User, Session as AppSession, now
+from . import settings
 from .settings import SESSION_COOKIE, CSRF_HEADER
 from .services.auth import create_session, ensure_admin, ph, require_permission, validate_session, verify_password
 from .services.audit import audit
@@ -263,6 +264,7 @@ async def schedule_loop():
         await asyncio.sleep(60)
 
 def startup_init():
+    settings.ensure_data_dir()
     Base.metadata.create_all(engine)
     with SessionLocal() as db:
         ensure_app_defaults(db)
@@ -274,7 +276,10 @@ def startup_init():
             token = CredentialService().get_instance_token(db, instance_id)
             return HomeAssistantAdapter(instance, token)
         reconcile_startup(db, adapter_factory=adapter_factory)
-startup_init()
+@app.on_event('startup')
+async def run_startup_init():
+    # Not at import: importing the module must not touch the DB, seed users, or reconcile against HA.
+    await asyncio.to_thread(startup_init)
 
 @app.on_event('startup')
 async def start_scheduler_task():
