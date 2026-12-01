@@ -51,7 +51,8 @@ def test_repeat_restart_with_unresolved_operation_does_not_redispatch(monkeypatc
     _fake_adapter(monkeypatch, posts)
     r = TestClient(app).post(f'/api/instances/{inst_id}/restart', **_hdr(sess))
     assert posts == [], f'restart re-sent to HA while operation was {status}'
-    assert r.status_code in (200, 409)
+    assert r.status_code == 409
+    assert 'already in progress' in r.json().get('detail', ''), 'UI reads `detail`; the reason must be there'
     db.close()
 
 

@@ -813,7 +813,7 @@ def restart_instance(instance_id:int, s=Depends(csrf), db: Session = Depends(get
     if op.request_id != request_id:
         # An unresolved operation already owns this action. Its send may have happened,
         # so never dispatch again; the caller must verify via recovery instead.
-        return JSONResponse(status_code=409, content={'ok': False, 'message': 'A restart is already in progress or unresolved; verify Home Assistant instead of re-sending',
+        return JSONResponse(status_code=409, content={'ok': False, 'detail': 'A restart is already in progress or unresolved; verify Home Assistant instead of re-sending',
                 'state': op.state, 'status': op.status, 'operation_id': op.id, 'recovery': op.recovery_action})
     db.commit()  # persist intent before any effect is sent
     token=CredentialService().get_instance_token(db, inst.id)
@@ -920,7 +920,7 @@ def fix_repair(data: RepairFixIn, s=Depends(csrf), db: Session = Depends(get_db)
         if op.status == 'succeeded':
             return {'ok': True, 'message': 'Repair action already verified', 'operation_id': op.id, 'status': op.status, 'recovery': op.recovery_action}
         if op.request_id != repair_request_id:
-            return JSONResponse(status_code=409, content={'ok': False, 'message': 'This repair is already in progress or unresolved; verify Home Assistant instead of re-sending',
+            return JSONResponse(status_code=409, content={'ok': False, 'detail': 'This repair is already in progress or unresolved; verify Home Assistant instead of re-sending',
                     'status': op.status, 'operation_id': op.id, 'recovery': op.recovery_action})
         db.commit()  # persist intent before any effect is sent
         reboot_result = {}
