@@ -28,7 +28,7 @@ from .services.audit import audit
 from .services.credentials import CredentialService
 from .services.ha_adapter import HomeAssistantAdapter, persist_instance_health, sync_updates, validate_instance_url
 from .services.automation import create_instance_backup, install_update, load_auto_policy, monitor_and_act, review_update_for_auto, skip_update, update_matches_stack
-from .services.reliability import create_operation, migrate_operation_columns, public_error_message, reconcile_operation, reconcile_startup, safe_append_diagnostic, safe_exception_message, _safe
+from .services.reliability import OperationBlocked, create_operation, migrate_operation_columns, public_error_message, reconcile_operation, reconcile_startup, safe_append_diagnostic, safe_exception_message, _safe
 
 app = FastAPI(title='Home Assistant Fleet Manager', version='0.1.0')
 app.add_middleware(GZipMiddleware, minimum_size=1024)
@@ -804,7 +804,7 @@ def restart_instance(instance_id:int, s=Depends(csrf), db: Session = Depends(get
     try:
         op = create_operation(db, kind='restart', instance=inst, request_id=request_id,
                               idempotency_key=f'restart:{inst.id}', recovery_action='retry_restart',
-                              details={'instance_id': inst.id, 'actor': s.user.email})
+                              details={'instance_id': inst.id, 'actor': s.user.email, 'dispatch_protocol': 2})
     except ValueError:
         raise HTTPException(409, 'Another incompatible operation is already active for this instance')
     if op.status == 'succeeded':
@@ -914,7 +914,7 @@ def fix_repair(data: RepairFixIn, s=Depends(csrf), db: Session = Depends(get_db)
             op = create_operation(db, kind=kind, instance=inst, request_id=repair_request_id,
                                   idempotency_key=f'{kind}:{inst.id}:{data.issue_id}',
                                   recovery_action='retry_restart',
-                                  details={'issue_id': data.issue_id, 'domain': data.domain, 'actor': s.user.email})
+                                  details={'issue_id': data.issue_id, 'domain': data.domain, 'actor': s.user.email, 'dispatch_protocol': 2})
         except ValueError:
             raise HTTPException(409, 'Another incompatible operation is already active for this instance')
         if op.status == 'succeeded':
@@ -1204,7 +1204,7 @@ def backup_instance(instance_id:int, s=Depends(csrf), db: Session = Depends(get_
     if not inst: raise HTTPException(404,'Instance not found')
     try:
         rec=create_instance_backup(db, inst, actor=f'user:{s.user.email}')
-    except ValueError as exc:
+    except OperationBlocked as exc:
         # Another operation is active or unresolved on this home; never send a backup on top of it.
         raise HTTPException(409, 'Another operation is active or unresolved for this instance; verify Home Assistant before backing up') from exc
     details = json.loads(rec.details_json or '{}')

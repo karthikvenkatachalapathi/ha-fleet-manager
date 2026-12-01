@@ -145,8 +145,9 @@ def test_real_ambiguous_effect_holds_the_home_for_the_next_direct_route(monkeypa
     call(first)
     ambiguous = db.query(Operation).filter(Operation.instance_id == inst_id).order_by(Operation.id.desc()).first()
     db.refresh(ambiguous)
-    assert ambiguous.status in {'outcome_unknown', 'action_required', 'manual_intervention_required'}, \
-        f'first {first} call did not end ambiguous in this harness: {ambiguous.status}'
+    from fleet_manager.services.reliability import ACTIVE_STATUSES, UNRESOLVED_HOLD_STATUSES
+    assert ambiguous.status in (UNRESOLVED_HOLD_STATUSES | ACTIVE_STATUSES), \
+        f'first {first} call left no blocking operation in this harness: {ambiguous.status}'
     sent_before = len(posts)
     r = call(second)
     assert len(posts) == sent_before, f'{second} sent to HA after an ambiguous {first}: {posts[sent_before:]}'

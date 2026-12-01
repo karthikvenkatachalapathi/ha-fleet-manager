@@ -75,6 +75,10 @@ def _safe(value: Any) -> Any:
     return value
 
 
+class OperationBlocked(ValueError):
+    """Another operation is active or unresolved on this home. Subclasses ValueError so existing catches still work."""
+
+
 def create_operation(db: Session, *, kind: str, instance: Instance | None = None,
                      idempotency_key: str | None = None, request_id: str | None = None,
                      recovery_action: str | None = None, details: dict | None = None,
@@ -89,7 +93,7 @@ def create_operation(db: Session, *, kind: str, instance: Instance | None = None
     if instance and kind in INCOMPATIBLE_KINDS:
         active = db.query(Operation).filter(Operation.instance_id == instance.id, Operation.status.in_(ACTIVE_STATUSES)).all()
         if active:
-            raise ValueError(f'active operation {active[0].id} blocks {kind}')
+            raise OperationBlocked(f'active operation {active[0].id} blocks {kind}')
         # An ambiguous outcome means the effect may still be in flight or applied. Hold the whole home on
         # every route, as bulk.run_cycle already does. Legacy rows (no durable dispatch protocol) never hold.
         # update_install/update_skip keep their own exact-target replay checks and the bulk dispatcher's
@@ -100,7 +104,7 @@ def create_operation(db: Session, *, kind: str, instance: Instance | None = None
             Operation.status.in_(UNRESOLVED_HOLD_STATUSES)).all()
             if durable_dispatch(o) and not (kind in update_kinds and o.kind in update_kinds)]
         if unresolved:
-            raise ValueError(f'unresolved operation {unresolved[0].id} ({unresolved[0].status}) holds this home for {kind}')
+            raise OperationBlocked(f'unresolved operation {unresolved[0].id} ({unresolved[0].status}) holds this home for {kind}')
     t = now()
     op = Operation(kind=kind, instance_id=instance.id if instance else None,
                    state='queued', status='queued', started_at=None,

@@ -757,7 +757,7 @@ def create_instance_backup(db: Session, inst: Instance, *, actor: str = 'user') 
     request_id = secrets.token_urlsafe(12)
     op = create_operation(db, kind='backup_create', instance=inst, request_id=request_id,
                           idempotency_key=f'backup_create:{inst.id}',
-                          recovery_action='verify_backup', details={'actor': actor}, deadline_seconds=900)
+                          recovery_action='verify_backup', details={'actor': actor, 'dispatch_protocol': 2}, deadline_seconds=900)
     existing = db.query(BackupRecord).filter(BackupRecord.details_json.like(f'%"operation_id": {op.id}%')).order_by(BackupRecord.id.desc()).first()
     if existing and op.status in {'succeeded', 'verification_pending', 'outcome_unknown'}:
         return existing
