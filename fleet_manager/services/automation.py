@@ -13,7 +13,7 @@ import os
 from urllib.parse import urlparse
 
 import httpx
-from sqlalchemy import event
+from sqlalchemy import event, update as sql_update
 from sqlalchemy.orm import Session
 
 from ..models import (
@@ -23,6 +23,7 @@ from ..models import (
     Instance,
     JobRun,
     Notification,
+    NotificationOutbox,
     Operation,
     PolicySetting,
     UpdateRecord,
@@ -159,19 +160,31 @@ def _send_email(cfg: dict, title: str, body: str) -> None:
         smtp.send_message(msg)
 
 
-def dispatch_notification(db: Session, notification: Notification) -> None:
-    """Queue outbound delivery to run only after the caller's transaction commits.
+OUTBOX_MAX_ATTEMPTS = 6          # failed deliveries per alert before it is parked as 'failed'
+OUTBOX_CLAIM_TIMEOUT_S = 600     # a 'sending' row older than this was abandoned by a crashed process
+OUTBOX_SENT_RETENTION_DAYS = 7
+OUTBOX_FAILED_RETENTION_DAYS = 30
 
-    Sending inside the transaction announced work that could still roll back, and a failing
-    audit write during dispatch could fail the primary outcome. A rollback discards the queue.
-    Delivery runs once per commit, in its own try/except, and never raises into the caller.
+
+def dispatch_notification(db: Session, notification: Notification) -> None:
+    """Record an outbound alert in the outbox, in the caller's transaction.
+
+    The row commits or rolls back together with the action, so a rolled-back action sends nothing and a
+    crash after commit cannot lose the alert (drain_outbox picks it up). An immediate send is attempted right
+    after the commit; its failure never reaches the caller. Delivery is at-least-once.
     """
-    pending = db.info.setdefault('pending_notifications', [])
     if notification.id is None:
         db.flush()
-    if not any(item['id'] == notification.id for item in pending):
-        pending.append({'id': notification.id, 'title': notification.title, 'body': notification.body,
-                        'instance_id': notification.instance_id})
+    rows = db.info.setdefault('outbox_rows', {})
+    row = rows.get(notification.id)
+    if row is None:
+        row = NotificationOutbox(notification_id=notification.id, instance_id=notification.instance_id,
+                                 title=notification.title, body=notification.body)
+        db.add(row)
+        rows[notification.id] = row
+    else:  # same notification re-dispatched inside one transaction: send its latest text once
+        row.title, row.body = notification.title, notification.body
+    db.flush()
     if not db.info.get('notification_hooks_installed'):
         db.info['notification_hooks_installed'] = True
         event.listen(db, 'after_commit', _flush_pending_notifications)
@@ -179,34 +192,94 @@ def dispatch_notification(db: Session, notification: Notification) -> None:
 
 
 def _discard_pending_notifications(session) -> None:
-    session.info.pop('pending_notifications', None)
+    session.info.pop('outbox_rows', None)
 
 
 def _flush_pending_notifications(session) -> None:
-    pending = session.info.pop('pending_notifications', None)
-    if not pending:
+    rows = session.info.pop('outbox_rows', None)
+    if not rows:
         return
-    from ..db import SessionLocal
-    side = SessionLocal()  # separate session: audit rows must not touch the committed primary
+    ids = [r.id for r in rows.values() if r.id is not None]
     try:
-        for item in pending:
+        drain_outbox(only_ids=ids)
+    except Exception:
+        pass  # the primary already committed; the scheduled drain retries
+
+
+def _backoff_seconds(attempts: int) -> int:
+    return min(3600, 60 * (2 ** max(0, attempts - 1)))
+
+
+def drain_outbox(*, only_ids: list[int] | None = None, limit: int = 25) -> int:
+    """Send due outbox rows. Safe to call from several processes: each row is claimed with a compare-and-set,
+    and channels already delivered are never re-sent. Returns the number of rows fully delivered."""
+    from datetime import timedelta
+    from ..db import SessionLocal
+    done = 0
+    with SessionLocal() as db:
+        t = now()
+        q = db.query(NotificationOutbox.id)
+        if only_ids is not None:
+            q = q.filter(NotificationOutbox.id.in_(only_ids), NotificationOutbox.status == 'pending')
+        else:
+            q = q.filter(
+                ((NotificationOutbox.status == 'pending') & (NotificationOutbox.next_attempt_at <= t)) |
+                ((NotificationOutbox.status == 'sending') & (NotificationOutbox.claimed_at <= t - timedelta(seconds=OUTBOX_CLAIM_TIMEOUT_S))))
+        ids = [r[0] for r in q.order_by(NotificationOutbox.id).limit(limit).all()]
+    for oid in ids:
+        with SessionLocal() as db:
+            row = db.get(NotificationOutbox, oid)
+            if not row or row.status not in ('pending', 'sending'):
+                continue
+            prior = row.status
+            claimed = db.execute(sql_update(NotificationOutbox).where(
+                NotificationOutbox.id == oid, NotificationOutbox.status == prior,
+                NotificationOutbox.claimed_at.is_(None) if row.claimed_at is None else NotificationOutbox.claimed_at == row.claimed_at)
+                .values(status='sending', claimed_at=now()).execution_options(synchronize_session=False)).rowcount
+            db.commit()
+            if not claimed:
+                continue
+            db.expire_all()
+            row = db.get(NotificationOutbox, oid)
+            delivered = set(json.loads(row.delivered_json or '[]'))
+            item = _PendingNotification({'id': row.notification_id, 'title': row.title, 'body': row.body,
+                                         'instance_id': row.instance_id})
+            def progress(channel: str, _row=row, _db=db, _delivered=delivered):
+                _delivered.add(channel)
+                _row.delivered_json = json.dumps(sorted(_delivered))
+                _db.commit()   # a crash after this point never re-sends this channel
             try:
-                _send_notification_now(side, item)
-                side.commit()
-            except Exception:
-                side.rollback()  # delivery/audit trouble is swallowed; the primary already committed
-    finally:
-        side.close()
+                results = _deliver(db, item, skip=delivered, progress=progress)
+            except Exception as exc:
+                results = {'_': f'failed:{type(exc).__name__}'}
+            failed = {c: r for c, r in results.items() if r.startswith('failed')}
+            row = db.get(NotificationOutbox, oid)
+            if not failed:
+                row.status, row.sent_at, row.claimed_at, row.last_error = 'sent', now(), None, None
+                done += 1
+            else:
+                row.attempts = (row.attempts or 0) + 1
+                row.last_error = ', '.join(f'{c}:{r}' for c, r in failed.items())[:300]
+                row.claimed_at = None
+                if row.attempts >= OUTBOX_MAX_ATTEMPTS:
+                    row.status = 'failed'
+                else:
+                    row.status = 'pending'
+                    row.next_attempt_at = now() + timedelta(seconds=_backoff_seconds(row.attempts))
+            db.commit()
+    with SessionLocal() as db:   # retention
+        t = now()
+        db.query(NotificationOutbox).filter(NotificationOutbox.status == 'sent',
+            NotificationOutbox.sent_at < t - timedelta(days=OUTBOX_SENT_RETENTION_DAYS)).delete(synchronize_session=False)
+        db.query(NotificationOutbox).filter(NotificationOutbox.status == 'failed',
+            NotificationOutbox.created_at < t - timedelta(days=OUTBOX_FAILED_RETENTION_DAYS)).delete(synchronize_session=False)
+        db.commit()
+    return done
 
 
 class _PendingNotification:
     def __init__(self, item):
         self.id, self.title, self.body, self.instance_id = item['id'], item['title'], item['body'], item['instance_id']
-
-
-def _send_notification_now(db: Session, item: dict) -> dict[str, str]:
-    notification = _PendingNotification(item)
-    return _deliver(db, notification)
 
 
 def _audit_quietly(db, **kwargs) -> None:
@@ -217,7 +290,7 @@ def _audit_quietly(db, **kwargs) -> None:
         db.rollback()
 
 
-def _deliver(db: Session, notification) -> dict[str, str]:
+def _deliver(db: Session, notification, skip=(), progress=None) -> dict[str, str]:
     """Send a notification through every enabled outbound channel (immediate).
 
     Dispatch failures are audited but never prevent the dashboard notification
@@ -232,7 +305,7 @@ def _deliver(db: Session, notification) -> dict[str, str]:
     }
     results: dict[str, str] = {}
     for channel, (enabled_key, sender) in senders.items():
-        if not cfg.get(enabled_key):
+        if not cfg.get(enabled_key) or channel in skip:
             continue
         try:
             sender(cfg, notification.title, notification.body)
@@ -249,6 +322,8 @@ def _deliver(db: Session, notification) -> dict[str, str]:
             )
         else:
             results[channel] = 'sent'
+            if progress:
+                progress(channel)
             _audit_quietly(
                 db,
                 action='notification_dispatch_sent',

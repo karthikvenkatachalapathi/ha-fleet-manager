@@ -221,6 +221,11 @@ def run_update_discovery(db: Session, *, actor: str = 'scheduler') -> dict:
 
 def run_schedule_cycle():
     try:
+        from .services.automation import drain_outbox
+        drain_outbox()   # alerts whose immediate send failed or whose process died after commit
+    except Exception:
+        pass
+    try:
         # Reconcile durable operations continuously, not only after a
         # process restart. This is read-only against Home Assistant.
         with SessionLocal() as reconcile_db:
