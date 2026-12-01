@@ -82,8 +82,17 @@ DEFAULT_NOTIFICATION_SETTINGS = {
 
 def normalized_policy(policy: dict | None = None) -> dict:
     merged = {**DEFAULT_AUTO_POLICY, **(policy or {})}
+    # A stored row can predate validation. A wrongly-typed field falls back to the SAFE DEFAULT for that field
+    # (never to an empty list, which would silently drop exclusions) instead of raising or splitting a string.
     for key in ('excluded_categories', 'excluded_stacks', 'safe_categories'):
-        merged[key] = [str(x).strip() for x in (merged.get(key) or []) if str(x).strip()]
+        value = merged.get(key)
+        if not isinstance(value, list) or not all(isinstance(x, str) for x in value):
+            merged[key] = list(DEFAULT_AUTO_POLICY[key])
+        else:
+            merged[key] = [x.strip() for x in value if x.strip()]
+    for key in ('auto_execute_enabled', 'requires_public_release_notes', 'block_on_breaking_or_action_required', 'core_haos_manual_only'):
+        if not isinstance(merged.get(key), bool):
+            merged[key] = DEFAULT_AUTO_POLICY[key]
     return merged
 
 

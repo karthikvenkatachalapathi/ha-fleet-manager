@@ -65,3 +65,41 @@ def test_put_still_updates_the_auto_update_policy(ctx):
     r = c.put('/api/policies/auto_update_policy', json={'value': {**before, 'auto_execute_enabled': False}}, **auth)
     assert r.status_code == 200, r.text
     c.put('/api/policies/auto_update_policy', json={'value': before}, **auth)
+
+
+# ---- the update policy itself must be validated: a bad save must not break the automation loop ----
+
+@pytest.mark.parametrize('bad', [
+    {'excluded_categories': 5},
+    {'excluded_categories': 'Core'},
+    {'excluded_stacks': {'a': 1}},
+    {'safe_categories': [['Add-on']]},
+    {'auto_execute_enabled': 'yes'},
+    {'block_on_breaking_or_action_required': 0},
+    {'core_haos_manual_only': None},
+    {'surprise_key': True},
+])
+def test_put_rejects_a_malformed_update_policy_and_stores_nothing(ctx, bad):
+    c, db, auth = ctx
+    before = db.query(PolicySetting).filter_by(key='auto_update_policy').one().value_json
+    r = c.put('/api/policies/auto_update_policy', json={'value': bad}, **auth)
+    assert r.status_code == 422, f'{bad} was accepted with {r.status_code}'
+    db.expire_all()
+    assert db.query(PolicySetting).filter_by(key='auto_update_policy').one().value_json == before
+
+
+def test_a_partial_valid_policy_is_still_accepted(ctx):
+    c, db, auth = ctx
+    before = json.loads(db.query(PolicySetting).filter_by(key='auto_update_policy').one().value_json)
+    r = c.put('/api/policies/auto_update_policy', json={'value': {'auto_execute_enabled': False, 'excluded_stacks': ['router']}}, **auth)
+    assert r.status_code == 200, r.text
+    c.put('/api/policies/auto_update_policy', json={'value': before}, **auth)
+
+
+@pytest.mark.parametrize('stored', [{'excluded_categories': 5}, {'excluded_stacks': {'a': 1}}, {'safe_categories': 7}, {'excluded_categories': 'Core'}])
+def test_an_already_stored_bad_policy_cannot_crash_or_weaken_the_loop(stored):
+    """Rows written before validation existed must degrade to the safe defaults for that field, never raise."""
+    from fleet_manager.services.automation import DEFAULT_AUTO_POLICY, normalized_policy
+    out = normalized_policy(stored)
+    for key in stored:
+        assert out[key] == DEFAULT_AUTO_POLICY[key], f'{key} became {out[key]!r}'

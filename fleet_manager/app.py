@@ -18,7 +18,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, RedirectResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.gzip import GZipMiddleware
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from sqlalchemy import text
 from sqlalchemy import or_, update
 from sqlalchemy.orm import Session
@@ -121,6 +121,19 @@ class ScheduleIn(BaseModel):
 class PolicyIn(BaseModel):
     value: dict
     description: str | None = None
+
+
+class AutoUpdatePolicyValue(BaseModel):
+    """The only generic policy. Strict types: a bad save must not be able to crash or silently weaken the
+    automation loop, and unknown keys are refused rather than stored."""
+    model_config = ConfigDict(extra='forbid', strict=True)
+    auto_execute_enabled: bool = Field(default=True)
+    excluded_categories: list[str] = Field(default=['Core', 'OS', 'Supervisor', 'Firmware'])
+    excluded_stacks: list[str] = Field(default=['router', 'zigbee', 'z-wave', 'matter', 'thread'])
+    safe_categories: list[str] = Field(default=['Add-on', 'HACS', 'Update Entity'])
+    requires_public_release_notes: bool = Field(default=True)
+    block_on_breaking_or_action_required: bool = Field(default=True)
+    core_haos_manual_only: bool = Field(default=True)
 class NotificationSettingsIn(BaseModel):
     ntfy_enabled: bool | None = None
     ntfy_url: str | None = None
@@ -1559,6 +1572,10 @@ def put_policy(key:str, data: PolicyIn, s=Depends(csrf), db: Session = Depends(g
     require_permission(s,'modify_update_policies')
     if key not in GENERIC_POLICY_KEYS:
         raise HTTPException(404, 'Unknown policy; use its dedicated settings route')
+    try:
+        data = PolicyIn(value=AutoUpdatePolicyValue.model_validate(data.value).model_dump(exclude_unset=True), description=data.description)
+    except ValidationError as exc:
+        raise HTTPException(422, 'Invalid update policy: ' + '; '.join(f"{'.'.join(str(x) for x in e['loc'])}: {e['msg']}" for e in exc.errors())) from exc
     p=db.query(PolicySetting).filter_by(key=key).one_or_none()
     if not p:
         p=PolicySetting(key=key); db.add(p)
