@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 from ..models import BackupRecord, JobRun, Operation, Instance, UpdateRecord, now
 
 ACTIVE_STATUSES = {'queued', 'running', 'restarting', 'reconnecting', 'accepted', 'verification_pending'}
+UNRESOLVED_HOLD_STATUSES = {'outcome_unknown', 'action_required', 'manual_intervention_required'}
 INCOMPATIBLE_KINDS = {'restart', 'repair_restart', 'repair_reboot', 'update_install', 'update_skip', 'backup_create'}
 SECRET_WORDS = ('token', 'password', 'secret', 'credential', 'ciphertext', 'authorization')
 
@@ -89,6 +90,17 @@ def create_operation(db: Session, *, kind: str, instance: Instance | None = None
         active = db.query(Operation).filter(Operation.instance_id == instance.id, Operation.status.in_(ACTIVE_STATUSES)).all()
         if active:
             raise ValueError(f'active operation {active[0].id} blocks {kind}')
+        # An ambiguous outcome means the effect may still be in flight or applied. Hold the whole home on
+        # every route, as bulk.run_cycle already does. Legacy rows (no durable dispatch protocol) never hold.
+        # update_install/update_skip keep their own exact-target replay checks and the bulk dispatcher's
+        # home hold, so an unresolved update never blocks another update here; everything else does.
+        update_kinds = {'update_install', 'update_skip'}
+        unresolved = [o for o in db.query(Operation).filter(
+            Operation.instance_id == instance.id,
+            Operation.status.in_(UNRESOLVED_HOLD_STATUSES)).all()
+            if durable_dispatch(o) and not (kind in update_kinds and o.kind in update_kinds)]
+        if unresolved:
+            raise ValueError(f'unresolved operation {unresolved[0].id} ({unresolved[0].status}) holds this home for {kind}')
     t = now()
     op = Operation(kind=kind, instance_id=instance.id if instance else None,
                    state='queued', status='queued', started_at=None,

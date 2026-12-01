@@ -1202,7 +1202,11 @@ def backup_instance(instance_id:int, s=Depends(csrf), db: Session = Depends(get_
     require_permission(s,'execute_backups')
     inst=db.get(Instance, instance_id)
     if not inst: raise HTTPException(404,'Instance not found')
-    rec=create_instance_backup(db, inst, actor=f'user:{s.user.email}')
+    try:
+        rec=create_instance_backup(db, inst, actor=f'user:{s.user.email}')
+    except ValueError as exc:
+        # Another operation is active or unresolved on this home; never send a backup on top of it.
+        raise HTTPException(409, 'Another operation is active or unresolved for this instance; verify Home Assistant before backing up') from exc
     details = json.loads(rec.details_json or '{}')
     operation_id = details.get('operation_id')
     op = db.get(Operation, operation_id) if operation_id else None
