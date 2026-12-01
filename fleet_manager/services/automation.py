@@ -13,6 +13,7 @@ import os
 from urllib.parse import urlparse
 
 import httpx
+from sqlalchemy import event
 from sqlalchemy.orm import Session
 
 from ..models import (
@@ -157,8 +158,66 @@ def _send_email(cfg: dict, title: str, body: str) -> None:
         smtp.send_message(msg)
 
 
-def dispatch_notification(db: Session, notification: Notification) -> dict[str, str]:
-    """Send a DB notification through every enabled outbound channel.
+def dispatch_notification(db: Session, notification: Notification) -> None:
+    """Queue outbound delivery to run only after the caller's transaction commits.
+
+    Sending inside the transaction announced work that could still roll back, and a failing
+    audit write during dispatch could fail the primary outcome. A rollback discards the queue.
+    Delivery runs once per commit, in its own try/except, and never raises into the caller.
+    """
+    pending = db.info.setdefault('pending_notifications', [])
+    if notification.id is None:
+        db.flush()
+    if not any(item['id'] == notification.id for item in pending):
+        pending.append({'id': notification.id, 'title': notification.title, 'body': notification.body,
+                        'instance_id': notification.instance_id})
+    if not db.info.get('notification_hooks_installed'):
+        db.info['notification_hooks_installed'] = True
+        event.listen(db, 'after_commit', _flush_pending_notifications)
+        event.listen(db, 'after_rollback', _discard_pending_notifications)
+
+
+def _discard_pending_notifications(session) -> None:
+    session.info.pop('pending_notifications', None)
+
+
+def _flush_pending_notifications(session) -> None:
+    pending = session.info.pop('pending_notifications', None)
+    if not pending:
+        return
+    from ..db import SessionLocal
+    side = SessionLocal()  # separate session: audit rows must not touch the committed primary
+    try:
+        for item in pending:
+            try:
+                _send_notification_now(side, item)
+                side.commit()
+            except Exception:
+                side.rollback()  # delivery/audit trouble is swallowed; the primary already committed
+    finally:
+        side.close()
+
+
+class _PendingNotification:
+    def __init__(self, item):
+        self.id, self.title, self.body, self.instance_id = item['id'], item['title'], item['body'], item['instance_id']
+
+
+def _send_notification_now(db: Session, item: dict) -> dict[str, str]:
+    notification = _PendingNotification(item)
+    return _deliver(db, notification)
+
+
+def _audit_quietly(db, **kwargs) -> None:
+    """Audit a delivery outcome; a failing audit write must never abort delivery to other channels."""
+    try:
+        audit(db, **kwargs)
+    except Exception:
+        db.rollback()
+
+
+def _deliver(db: Session, notification) -> dict[str, str]:
+    """Send a notification through every enabled outbound channel (immediate).
 
     Dispatch failures are audited but never prevent the dashboard notification
     from being created. Secrets are intentionally excluded from audit metadata.
@@ -178,7 +237,7 @@ def dispatch_notification(db: Session, notification: Notification) -> dict[str, 
             sender(cfg, notification.title, notification.body)
         except Exception as exc:
             results[channel] = f'failed:{type(exc).__name__}'
-            audit(
+            _audit_quietly(
                 db,
                 action='notification_dispatch_failed',
                 resource_type='notification',
@@ -189,7 +248,7 @@ def dispatch_notification(db: Session, notification: Notification) -> dict[str, 
             )
         else:
             results[channel] = 'sent'
-            audit(
+            _audit_quietly(
                 db,
                 action='notification_dispatch_sent',
                 resource_type='notification',
