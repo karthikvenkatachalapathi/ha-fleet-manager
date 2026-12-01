@@ -4,6 +4,8 @@ import json
 import re
 import secrets
 import smtplib
+import socket
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -123,6 +125,9 @@ def load_notification_settings(db: Session) -> dict:
     return _load_json_setting(db, 'notification_settings', DEFAULT_NOTIFICATION_SETTINGS)
 
 
+NOTIFY_SEND_TOTAL_SECONDS = 20   # whole send; httpx/smtplib timeouts are per read, so a trickling endpoint evades them
+
+
 def _send_ntfy(cfg: dict, title: str, body: str) -> None:
     url = (cfg.get('ntfy_url') or 'https://ntfy.sh').rstrip('/')
     topic = (cfg.get('ntfy_topic') or '').strip('/')
@@ -131,14 +136,14 @@ def _send_ntfy(cfg: dict, title: str, body: str) -> None:
     headers = {'Title': title}
     if cfg.get('ntfy_token'):
         headers['Authorization'] = f"Bearer {cfg['ntfy_token']}"
-    with httpx.Client(timeout=15, trust_env=False) as client:
+    with httpx.Client(timeout=15, trust_env=False) as client, _wall_clock(client, NOTIFY_SEND_TOTAL_SECONDS):
         client.post(f'{url}/{topic}', content=body.encode(), headers=headers).raise_for_status()
 
 
 def _send_pushover(cfg: dict, title: str, body: str) -> None:
     if not cfg.get('pushover_user_key') or not cfg.get('pushover_app_token'):
         raise ValueError('Pushover user key and application token are required')
-    with httpx.Client(timeout=15, trust_env=False) as client:
+    with httpx.Client(timeout=15, trust_env=False) as client, _wall_clock(client, NOTIFY_SEND_TOTAL_SECONDS):
         client.post(
             'https://api.pushover.net/1/messages.json',
             data={'token': cfg['pushover_app_token'], 'user': cfg['pushover_user_key'], 'title': title, 'message': body},
@@ -149,7 +154,7 @@ def _send_telegram(cfg: dict, title: str, body: str) -> None:
     if not cfg.get('telegram_bot_token') or not cfg.get('telegram_chat_id'):
         raise ValueError('Telegram bot token and chat ID are required')
     url = f"https://api.telegram.org/bot{cfg['telegram_bot_token']}/sendMessage"
-    with httpx.Client(timeout=15, trust_env=False) as client:
+    with httpx.Client(timeout=15, trust_env=False) as client, _wall_clock(client, NOTIFY_SEND_TOTAL_SECONDS):
         client.post(url, json={'chat_id': cfg['telegram_chat_id'], 'text': f'{title}\n\n{body}'}).raise_for_status()
 
 
@@ -163,10 +168,24 @@ def _send_email(cfg: dict, title: str, body: str) -> None:
     msg['To'] = cfg['email_to']
     msg.set_content(body)
     with smtplib.SMTP(cfg['smtp_host'], int(cfg.get('smtp_port') or 587), timeout=15) as smtp:
-        smtp.starttls()
-        if cfg.get('smtp_username') or cfg.get('smtp_password'):
-            smtp.login(cfg.get('smtp_username') or '', cfg.get('smtp_password') or '')
-        smtp.send_message(msg)
+        def _cut():
+            try:
+                if smtp.sock is not None:
+                    smtp.sock.shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
+        watchdog = threading.Timer(NOTIFY_SEND_TOTAL_SECONDS, _cut); watchdog.daemon = True; watchdog.start()
+        try:
+            _send_email_session(smtp, cfg, msg)
+        finally:
+            watchdog.cancel()
+
+
+def _send_email_session(smtp, cfg: dict, msg) -> None:
+    smtp.starttls()
+    if cfg.get('smtp_username') or cfg.get('smtp_password'):
+        smtp.login(cfg.get('smtp_username') or '', cfg.get('smtp_password') or '')
+    smtp.send_message(msg)
 
 
 OUTBOX_MAX_ATTEMPTS = 6          # failed deliveries per alert before it is parked as 'failed'
