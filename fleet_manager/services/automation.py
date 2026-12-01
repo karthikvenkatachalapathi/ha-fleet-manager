@@ -34,7 +34,7 @@ from .credentials import CredentialService
 from .ha_adapter import HomeAssistantAdapter, persist_instance_health, sync_updates, _wall_clock
 from .release_parser import parse_breaking_sections, BREAKING_PATTERN
 from .secret_settings import decrypt_secret_fields
-from .reliability import create_operation, safe_append_diagnostic, safe_exception_message
+from .reliability import create_operation, safe_append_diagnostic, safe_exception_message, OperationBlocked
 
 try:
     from zoneinfo import ZoneInfo
@@ -805,6 +805,10 @@ def create_instance_backup(db: Session, inst: Instance, *, actor: str = 'user') 
         # An earlier request already owns this backup and it is still unresolved (queued/running).
         # Its send may have happened; never send a second backup. Return the existing record.
         return existing
+    if op.request_id != request_id:
+        # An earlier request committed this intent but left no record (crash between commit and send). Its send may
+        # have reached HA, so never send a second backup over it; the startup/reconcile path resolves it.
+        raise OperationBlocked(f'backup operation {op.id} from an earlier request is unresolved')
     rec = BackupRecord(instance_id=inst.id, provider='home_assistant', status='running', started_at=now(), name=f'Fleet Manager backup {ct_now()}')
     db.add(rec); db.flush()
     details = {'actor': actor, 'operation_id': op.id, 'request_id': op.request_id,

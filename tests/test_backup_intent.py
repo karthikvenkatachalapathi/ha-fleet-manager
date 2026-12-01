@@ -111,3 +111,29 @@ def test_definite_unsupported_may_try_next_service(monkeypatch):
     r = TestClient(app).post(f'/api/instances/{inst_id}/backup', **_hdr(sess))
     assert len(posts) == 2 and r.json()['status'] in ('completed', 'verification_pending')
     db.close()
+
+
+def test_crashed_queued_intent_without_a_record_is_not_re_sent(monkeypatch):
+    """Intent committed, process died before any BackupRecord/send was confirmed: a new request must not send."""
+    from fleet_manager.app import app
+    db, inst_id, sess = _setup('bk-crash@example.local', 'Bkcrash')
+    inst = db.get(Instance, inst_id)
+    create_operation(db, kind='backup_create', instance=inst, idempotency_key=f'backup_create:{inst_id}',
+                     recovery_action='verify_backup', details={'dispatch_protocol': 2}, deadline_seconds=900)
+    db.commit()                                   # status 'queued', no BackupRecord
+    posts = []
+    _adapter(monkeypatch, posts)
+    r = TestClient(app).post(f'/api/instances/{inst_id}/backup', **_hdr(sess))
+    assert posts == [], f'a second backup was sent over an unconfirmed earlier intent: {posts}'
+    assert r.status_code in (200, 409)
+    db.close()
+
+
+def test_backup_still_sends_when_nothing_is_pending(monkeypatch):
+    from fleet_manager.app import app
+    db, inst_id, sess = _setup('bk-clean@example.local', 'Bkclean')
+    posts = []
+    _adapter(monkeypatch, posts)
+    r = TestClient(app).post(f'/api/instances/{inst_id}/backup', **_hdr(sess))
+    assert r.status_code == 200 and len(posts) == 1
+    db.close()
