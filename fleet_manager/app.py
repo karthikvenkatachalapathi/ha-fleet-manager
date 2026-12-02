@@ -985,10 +985,17 @@ def build_attention(db: Session, session) -> list[dict]:
         if i.connectivity_state not in (None, 'online', 'restarting', 'unknown'):
             add('offline', 'high', f'{i.friendly_name} is unreachable', 'Fleet Manager cannot reach this home. Check the connection or token.', 'Settings', instance_id=i.id)
         elif i.health_state in ('warning', 'critical'):
-            add('unhealthy', 'high' if i.health_state == 'critical' else 'medium', f'{i.friendly_name} reports {i.health_state} health',
-                'Open the instance to see why.', 'Settings', instance_id=i.id)
+            crit = db.query(UpdateRecord).filter(UpdateRecord.instance_id == i.id, UpdateRecord.installation_state == 'available',
+                                                 UpdateRecord.skip_state != 'skipped', UpdateRecord.critical_state == True).all()  # noqa: E712
+            names = ', '.join(sorted({(u.component or 'an update') for u in crit})[:4])
+            why = (f'{len(crit)} important update{"s" if len(crit) != 1 else ""} waiting: {names}. Home Assistant marks these as critical (Core, OS or Supervisor), so the home is flagged until they are installed or skipped.'
+                   if crit else f'Home Assistant reports {i.health_state} health. Open the home to see the details.')
+            add('unhealthy', 'high' if i.health_state == 'critical' else 'medium', f'{i.friendly_name} has important updates waiting' if crit else f'{i.friendly_name} reports {i.health_state} health',
+                why, 'Updates' if crit else 'Settings', instance_id=i.id)
         if i.backup_compliance_state not in (None, 'current'):
-            add('backup', 'low', f'{i.friendly_name} has no current backup', f'Backup status: {i.backup_compliance_state}.', 'Settings', instance_id=i.id)
+            add('backup', 'low', f'{i.friendly_name} has no recent backup on record',
+                'Home Assistant has not reported a backup in the last few days. Open Backups to make one.' if i.backup_compliance_state in ('unknown', 'stale', 'missing') else f'Backup status: {i.backup_compliance_state}. Open Backups to make one.',
+                'Backups', instance_id=i.id)
 
     review: dict[int, int] = {}
     plain: dict[int, int] = {}
@@ -1000,7 +1007,7 @@ def build_attention(db: Session, session) -> list[dict]:
         bucket[u.instance_id] = bucket.get(u.instance_id, 0) + 1
     for iid, n in review.items():
         name = homes[iid].friendly_name if iid in homes else 'A home'
-        add('updates_review', 'high', f'{n} update{"s" if n != 1 else ""} need your review on {name}',
+        add('updates_review', 'high', f'{n} update{"s" if n != 1 else ""} need your decision on {name}',
             'Breaking changes, manual steps or required approval.', 'Updates', n, iid)
     for iid, n in plain.items():
         name = homes[iid].friendly_name if iid in homes else 'A home'
