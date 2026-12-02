@@ -46,3 +46,31 @@ def test_ordinary_notes_do_not_block_auto_update(text):
 @pytest.mark.parametrize('text', ['Breaking changes: x', 'action required: y', 'Deprecated: z', 'migration required', 'upgrade notes'])
 def test_existing_phrases_still_match(text):
     assert BREAKING_RE.search(text) and parse_breaking_sections(text)[0]
+
+
+# ---- phrasings the first pass missed: each one tells the owner to DO something, so it must not auto-install ----
+
+import pytest as _pytest
+
+
+@_pytest.mark.parametrize('line', [
+    'You must update your configuration before upgrading',
+    'You must change your automations to use the new service',
+    'Migration needed: run the migration script',
+    'Migration is necessary for existing installs',
+    'Config entries will be reset after this update',
+    'This update will reset your dashboards',
+    'Please reset your credentials after updating',
+])
+def test_instructions_to_the_owner_block_auto_update(line):
+    from fleet_manager.services.automation import BREAKING_RE
+    from fleet_manager.services.release_parser import parse_breaking_sections
+    assert BREAKING_RE.search(line), f'BREAKING_RE missed: {line}'
+    assert parse_breaking_sections(line)[0] is True, f'parser missed: {line}'
+
+
+@_pytest.mark.parametrize('line', ['Fixed typo in docs', 'Bumped dependency foo to 1.2', 'Improved the reset button animation', 'Added a dark theme'])
+def test_ordinary_notes_still_pass(line):
+    from fleet_manager.services.automation import BREAKING_RE
+    from fleet_manager.services.release_parser import parse_breaking_sections
+    assert not BREAKING_RE.search(line) and parse_breaking_sections(line)[0] is False, line

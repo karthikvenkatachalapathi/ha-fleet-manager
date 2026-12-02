@@ -9,6 +9,8 @@ BREAKING_PATTERN = (
     r'|deprecated|removed|upgrade\s+notes?'
     r'|no\s+longer\s+(?:supported|works?|available|accepted|compatible)|fails?\s+to\s+(?:start|load|boot)'
     r'|drops?\s+support|must\s+be\s+(?:updated|migrated|reinstalled|reconfigured|changed)'
+    r'|must\s+(?:update|change|migrate|reconfigure|reinstall)\s+your|migration\s+(?:needed|necessary|is\s+needed|is\s+necessary)'
+    r'|will\s+(?:be\s+)?reset|reset\s+your'
 )
 
 
