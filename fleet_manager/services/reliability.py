@@ -19,10 +19,28 @@ INCOMPATIBLE_KINDS = {'restart', 'repair_restart', 'repair_reboot', 'update_inst
 SECRET_WORDS = ('token', 'password', 'secret', 'credential', 'ciphertext', 'authorization')
 
 
-def public_error_message(code: str | None) -> str:
-    """Return actionable error categories without echoing provider payloads."""
+def public_error_message(code: str | None, status: int | None = None) -> str:
+    """Return actionable error categories without echoing provider payloads. `status` is only an HTTP status number."""
     raw = str(code or 'operation_error')
     text = raw.lower()
+    if 'httpstatus' in text:
+        if status in (401, 403):
+            return f'Home Assistant refused the request (HTTP {status}). Check the access token in Instance config'
+        if status == 404:
+            return 'Home Assistant does not offer this action (HTTP 404)'
+        if status == 409:
+            return 'Home Assistant is busy with something else (HTTP 409). Wait a few minutes and try again'
+        if isinstance(status, int) and status >= 500:
+            return f'Home Assistant had an internal error (HTTP {status}). Check its logs'
+        return f'Home Assistant rejected the request (HTTP {status})' if isinstance(status, int) else 'Home Assistant rejected the request'
+    if 'remoteprotocol' in text or 'readerror' in text or 'incompleteread' in text:
+        return 'Home Assistant closed the connection before answering, so the result is not known yet'
+    if 'rebootoutcomeunknown' in text:
+        return 'The reboot request may or may not have reached the host. Check that the home came back'
+    if 'automatic_backup_failed' in text:
+        return 'Home Assistant started the backup but it did not finish'
+    if 'dispatch_not_confirmed' in text:
+        return 'The request was recorded but never confirmed as sent. Check Home Assistant'
     if 'auth' in text or 'permission' in text or 'forbidden' in text:
         return 'Authentication or permission failed'
     if 'timeout' in text:
@@ -36,7 +54,8 @@ def public_error_message(code: str | None) -> str:
 
 
 def safe_exception_message(exc: BaseException) -> str:
-    return public_error_message(type(exc).__name__)
+    status = getattr(getattr(exc, 'response', None), 'status_code', None)
+    return public_error_message(type(exc).__name__, status if isinstance(status, int) else None)
 
 
 def aware_utc(value: datetime | None) -> datetime | None:
