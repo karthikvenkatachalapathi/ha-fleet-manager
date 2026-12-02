@@ -54,6 +54,25 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(title='Home Assistant Fleet Manager', version='0.1.0', lifespan=lifespan)
 app.add_middleware(GZipMiddleware, minimum_size=1024)
+
+SECURITY_HEADERS = {
+    'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'DENY',
+    'Referrer-Policy': 'same-origin',
+    # No script-src/style-src: the UI uses inline handlers and one inline style block. The UI is never embedded, so framing is denied.
+    'Content-Security-Policy': "frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'",
+}
+
+
+@app.middleware('http')
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    for name, value in SECURITY_HEADERS.items():
+        response.headers.setdefault(name, value)
+    if request.url.path.startswith('/api/'):
+        response.headers.setdefault('Cache-Control', 'no-store')   # API bodies carry fleet state and must not sit in a shared cache
+    return response
+
 ROOT = __import__('pathlib').Path(__file__).resolve().parents[1]
 app.mount('/assets', StaticFiles(directory=ROOT / 'fleet_manager' / 'static'), name='assets')
 LOGIN_FAILURES: dict[str, list[datetime]] = defaultdict(list)
