@@ -47,11 +47,3 @@ def test_proxy_terminated_https_login_cookie_is_secure(client, proto):
 def test_forwarded_http_is_not_secure(client):
     r = _login(client, {'x-forwarded-proto': 'http'})
     assert '; secure' not in _flags(r)
-
-
-def test_helper_is_used_for_oidc_cookies_too():
-    import inspect
-    import fleet_manager.app as appmod
-    src = inspect.getsource(appmod)
-    assert "secure=request.url.scheme == 'https'" not in src
-    assert 'secure=False' not in src

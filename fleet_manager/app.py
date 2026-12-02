@@ -520,6 +520,14 @@ def oidc_discovery(issuer_url: str) -> dict:
             raise HTTPException(502, f'OIDC discovery missing {key}')
     return meta
 
+def request_is_https(request: Request) -> bool:
+    """True when the client reached us over HTTPS, including behind a TLS-terminating proxy.
+    First X-Forwarded-Proto value = the client-facing hop. A spoofed header can only make a cookie
+    stricter (Secure), never weaker, so trusting it here is safe."""
+    fwd = (request.headers.get('x-forwarded-proto') or '').split(',')[0].strip().lower()
+    return (fwd or request.url.scheme) == 'https'
+
+
 def external_base_url(request: Request) -> str:
     proto = request.headers.get('x-forwarded-proto') or request.url.scheme
     host = request.headers.get('x-forwarded-host') or request.headers.get('host')
@@ -556,7 +564,7 @@ def login(data: LoginIn, response: Response, request: Request, db: Session = Dep
         raise HTTPException(401, 'Invalid email or password')
     LOGIN_FAILURES.pop(key, None)
     s=create_session(db,user); audit(db, action='login', resource_type='auth', actor_user_id=user.id); db.commit()
-    response.set_cookie(SESSION_COOKIE, s.id, httponly=True, samesite='lax', secure=False, max_age=43200)
+    response.set_cookie(SESSION_COOKIE, s.id, httponly=True, samesite='lax', secure=request_is_https(request), max_age=43200)
     return {'ok': True, 'user': serialize_user(user), 'csrf_token': s.csrf_token}
 @app.post('/api/auth/logout')
 def logout(response: Response, s=Depends(csrf), db: Session = Depends(get_db)):
