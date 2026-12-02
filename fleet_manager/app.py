@@ -854,10 +854,16 @@ def oidc_callback(request: Request, code: str | None = None, state: str | None =
     email = (profile.get('email') or profile.get('preferred_username') or '').strip().lower()
     if not email or '@' not in email:
         raise HTTPException(403, 'OIDC profile did not provide an email address')
+    if profile.get('email_verified') is False:
+        audit(db, action='oidc_login_denied', resource_type='auth', result='failed', metadata={'reason': 'email_not_verified'})
+        db.commit()
+        return oidc_error_page('Your identity provider reports this email address as unverified, so sign-in was refused.', status_code=403)
     user = db.query(User).filter_by(email=email).one_or_none()
     if not user:
-        user = User(email=email, username=profile.get('preferred_username') or None, display_name=profile.get('name') or None, password_hash=ph.hash(secrets.token_urlsafe(32)), role='admin')
-        db.add(user); db.flush()
+        # Sign-in never creates an account. An administrator creates the user first.
+        audit(db, action='oidc_login_denied', resource_type='auth', result='failed', metadata={'reason': 'no_matching_account'})
+        db.commit()
+        return oidc_error_page('No Fleet Manager account matches this identity. Ask an administrator to create one.', status_code=403)
     elif profile.get('name') and not user.display_name:
         user.display_name = profile.get('name')
     sess = create_session(db, user)
