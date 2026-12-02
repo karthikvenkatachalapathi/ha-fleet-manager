@@ -96,15 +96,15 @@
     if (st === 'action_required') return done('checking', 'Installed, restart pending', 'The update is in. Fleet Manager restarts the home to finish, then continues.');
     if (['outcome_unknown', 'manual_intervention_required'].includes(st)) {
       out.needsYou = true; out.holdOperation = item.operation || null;
-      return done('needs_you', 'Needs you', "The update was sent, but Fleet Manager could not confirm it worked. Check " + base.name + " in Home Assistant, then record what you found. Nothing else on this home will start until you do.");
+      return done('needs_you', 'Needs Attention', "The update was sent, but Fleet Manager could not confirm it worked. Check " + base.name + " in Home Assistant, then record what you found. Nothing else on this home will start until you do.");
     }
     if (['dispatching', 'running', 'accepted'].includes(st)) return done('installing', 'Installing now', 'Sent to Home Assistant. This usually takes a minute or two.');
     if (['verification_pending', 'reconnecting', 'restarting'].includes(st)) return done('checking', 'Checking it worked', 'Waiting for Home Assistant to report the new version.');
     if (st === 'waiting_verification' || st === 'queued') {
       if (reason.startsWith('waiting_for_restart:')) return done('waiting', 'Waiting for restart', 'Another update on this home needs a restart before this one can run.');
       if (reason.startsWith('restarting_to_continue') || reason === 'waiting_for_restart_clearance') return done('checking', 'Restarting the home', 'Fleet Manager is restarting this home so your updates can continue. The rest start by themselves afterwards.');
-      if (reason === 'waiting_for_host_reboot_approval') { out.needsYou = true; return done('needs_you', 'Needs you', 'The home computer must be rebooted to continue. Turn on automatic reboot for this home (Edit instance), or reboot it yourself.'); }
-      if (['restart_did_not_clear_hold', 'restart_outcome_unknown'].includes(reason)) { out.needsYou = true; return done('needs_you', 'Needs you', 'A restart was sent but Home Assistant did not finish clearing it. Check the home, then retry. Fleet Manager will not restart it again by itself.'); }
+      if (reason === 'waiting_for_host_reboot_approval') { out.needsYou = true; return done('needs_you', 'Needs Attention', 'The home computer must be rebooted to continue. Turn on automatic reboot for this home (Edit instance), or reboot it yourself.'); }
+      if (['restart_did_not_clear_hold', 'restart_outcome_unknown'].includes(reason)) { out.needsYou = true; return done('needs_you', 'Needs Attention', 'A restart was sent but Home Assistant did not finish clearing it. Check the home, then retry. Fleet Manager will not restart it again by itself.'); }
       return done('waiting', 'Waiting its turn', 'Updates on one home run one at a time. This one starts when the previous one finishes.');
     }
     if (st === 'blocked') {
@@ -131,7 +131,7 @@
       if (installing) bits.push(installing + ' installing now');
       if (checking) bits.push(checking + ' being checked');
       if (waiting) bits.push(waiting + ' waiting their turn');
-      if (needsYou) bits.push(needsYou + ' need you');
+      if (needsYou) bits.push(needsYou + ' need attention');
       headline = finished + ' of ' + total + ' finished · ' + bits.join(' · ');
     } else {
       const bits = [done + ' ' + verb];

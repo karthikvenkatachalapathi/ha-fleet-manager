@@ -11,7 +11,7 @@ const view = (item, ops = [], action = 'update') => F.bulkRowView(item, updates,
 
 test('an unconfirmed install says plainly what happened, what to check and that the home is held', () => {
   const v = view({ update: 63, instance: 2, operation: 153, status: 'outcome_unknown' });
-  assert.equal(v.stage, 'needs_you'); assert.equal(v.label, 'Needs you'); assert.equal(v.needsYou, true); assert.equal(v.holdOperation, 153);
+  assert.equal(v.stage, 'needs_you'); assert.equal(v.label, 'Needs Attention'); assert.equal(v.needsYou, true); assert.equal(v.holdOperation, 153);
   assert.match(v.explain, /could not confirm it worked/); assert.match(v.explain, /ESPHome Device Builder in Home Assistant/); assert.match(v.explain, /Nothing else on this home will start/);
   assert.doesNotMatch(v.explain, /outcome unknown|inspect Home Assistant/i);
 });
@@ -25,7 +25,7 @@ test('every stage a batch item can be in has a plain label and a sentence', () =
   const cases = [['queued', null, 'waiting', 'Waiting its turn'], ['waiting_verification', 'waiting_for_operation:9', 'waiting', 'Waiting its turn'], ['queued', 'waiting_for_restart:5', 'waiting', 'Waiting for restart'],
     ['dispatching', null, 'installing', 'Installing now'], ['running', null, 'installing', 'Installing now'], ['verification_pending', null, 'checking', 'Checking it worked'],
     ['queued', 'restarting_to_continue', 'checking', 'Restarting the home'], ['action_required', null, 'checking', 'Installed, restart pending'],
-    ['queued', 'waiting_for_host_reboot_approval', 'needs_you', 'Needs you'], ['queued', 'restart_did_not_clear_hold', 'needs_you', 'Needs you'],
+    ['queued', 'waiting_for_host_reboot_approval', 'needs_you', 'Needs Attention'], ['queued', 'restart_did_not_clear_hold', 'needs_you', 'Needs Attention'],
     ['succeeded', null, 'done', 'Done'], ['blocked', 'not_pending', 'blocked', 'Not started'], ['blocked', 'previous_outcome_unverified:153', 'needs_you', 'Held back'], ['failed', 'update_not_found', 'failed', 'Failed']];
   for (const [status, reason, stage, label] of cases) {
     const v = view({ update: 70, instance: 2, status, reason });

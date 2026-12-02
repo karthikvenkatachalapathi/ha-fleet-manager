@@ -97,3 +97,20 @@ def test_startup_installs_a_15_minute_read_only_home_check():
         assert db.query(Schedule).filter(Schedule.kind == 'update_discovery').count() == len(rows)
     finally:
         db.close()
+
+
+def test_home_cards_say_why(world):
+    from fleet_manager.app import build_attention
+    from fleet_manager.models import UpdateRecord
+    home = world['home']
+    home.health_state = 'warning'; home.backup_compliance_state = 'unknown'
+    world['db'].add(UpdateRecord(instance_id=home.id, entity_id='update.core', component='Home Assistant Core', category='Core',
+                                 installation_state='available', skip_state='none', critical_state=True))
+    world['db'].commit()
+    try:
+        items = {i['kind']: i for i in build_attention(world['db'], None) if i['instance_id'] == home.id}
+        assert 'important update' in items['unhealthy']['detail'] and 'Home Assistant Core' in items['unhealthy']['detail']
+        assert items['unhealthy']['page'] == 'Updates' and 'Open the instance' not in items['unhealthy']['detail']
+        assert items['backup']['page'] == 'Backups' and 'Open Backups' in items['backup']['detail']
+    finally:
+        world['db'].query(UpdateRecord).filter(UpdateRecord.instance_id == home.id).delete(); world['db'].commit()

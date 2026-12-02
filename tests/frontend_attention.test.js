@@ -33,7 +33,7 @@ test('loadAttention keeps the last good list when the request fails, and never t
   assert.equal(data.attention.length, 1);
 });
 
-test('only the Needs you page and Updates carry a nav badge; History and Settings never do', () => {
+test('only the Needs Attention page and Updates carry a nav badge; History and Settings never do', () => {
   const f = new Function('data', 'visibleUpdates', 'updateIsPending', 'needsYouCount', fn('navBadge') + '; return navBadge;');
   const badge = f({ repairs: [], attention: [item({ page: 'Recent activity', severity: 'high', count: 2 })] }, () => [], () => false, () => 4);
   assert.match(badge('Repairs'), />4</);

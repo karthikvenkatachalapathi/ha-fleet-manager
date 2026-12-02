@@ -22,7 +22,7 @@
   const tabs=content.querySelector('.settingsTabs');
   if(tabs&&!tabs.querySelector('.mobileSettingsChooser')){
    const chooser=document.createElement('select');chooser.className='mobileSettingsChooser';chooser.setAttribute('aria-label',tabs.dataset.tabLabel||'Settings section');
-   tabs.querySelectorAll('.settingsTab').forEach(button=>{const option=document.createElement('option');option.value=button.textContent.trim();option.textContent=option.value;option.selected=button.classList.contains('active');chooser.appendChild(option)});
+   tabs.querySelectorAll('.settingsTab').forEach(button=>{const option=document.createElement('option');option.value=button.dataset.tab||button.textContent.trim();option.textContent=button.textContent.trim();option.selected=button.classList.contains('active');chooser.appendChild(option)});
    const setter=tabs.dataset.tabSetter;chooser.addEventListener('change',()=>setter?window[setter](chooser.value):window.setSettingsTab(chooser.value));tabs.appendChild(chooser);
   }
   const filters=content.querySelector('.filters:has(#fSearch)');
