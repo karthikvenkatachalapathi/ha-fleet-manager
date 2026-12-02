@@ -418,6 +418,8 @@ def migrate_instance_columns(engine) -> None:
             conn.execute(text('ALTER TABLE instances ADD COLUMN sync_budget_seconds INTEGER'))
         if existing and 'auto_host_reboot' not in existing:
             conn.execute(text('ALTER TABLE instances ADD COLUMN auto_host_reboot BOOLEAN NOT NULL DEFAULT 0'))
+        if existing and 'last_ha_backup_at' not in existing:
+            conn.execute(text('ALTER TABLE instances ADD COLUMN last_ha_backup_at DATETIME'))
         if existing and 'backup_availability' not in existing:
             conn.execute(text("ALTER TABLE instances ADD COLUMN backup_availability VARCHAR(40) NOT NULL DEFAULT 'unknown'"))
 

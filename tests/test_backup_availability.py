@@ -67,3 +67,55 @@ def test_migration_adds_the_column_to_an_existing_database():
     with e.begin() as c:
         cols = {r[1] for r in c.execute(text('PRAGMA table_info(instances)'))}
     assert 'backup_availability' in cols
+
+
+def test_newest_backup_time_takes_the_latest_backup_from_any_source_and_ignores_junk():
+    from datetime import datetime
+    info = {'backups': [
+        {'backup_id': 'a', 'date': '2026-12-01T10:00:00+00:00', 'name': 'Automatic backup'},
+        {'backup_id': 'b', 'date': '2026-12-02T05:30:00.123+00:00', 'name': 'Google Drive Backup add-on'},   # add-on backup
+        {'backup_id': 'c', 'date': 'not-a-date'}, {'backup_id': 'd'}, 'junk', None]}
+    assert ha_adapter.newest_backup_time(info) == datetime(2026, 12, 2, 5, 30, 0, 123000)
+    assert ha_adapter.newest_backup_time({}) is None and ha_adapter.newest_backup_time({'backups': 'x'}) is None
+
+
+def test_health_check_records_the_latest_ha_backup_and_a_failed_lookup_keeps_the_old_value(db, monkeypatch):
+    from datetime import datetime
+    d, inst = db
+    state = {'info': {'backups': [{'date': '2026-12-02T05:30:00+00:00'}]}}
+
+    class A:
+        def __init__(self, *a, **k): pass
+        def test_connection(self): return {'config': {'version': 'x', 'location_name': 'x'}, 'state_count': 1}
+        def available_backup_services(self): return ['/api/services/backup/create']
+        def backup_info(self):
+            if state['info'] is None: raise TimeoutError('slow')
+            return state['info']
+    monkeypatch.setattr(ha_adapter, 'HomeAssistantAdapter', A)
+    ha_adapter.persist_instance_health(d, inst, 't'); d.commit()
+    assert inst.last_ha_backup_at == datetime(2026, 12, 2, 5, 30)
+    state['info'] = None
+    ha_adapter.persist_instance_health(d, inst, 't'); d.commit()
+    assert inst.last_ha_backup_at == datetime(2026, 12, 2, 5, 30) and inst.connectivity_state == 'online'
+    state['info'] = {'backups': []}
+    ha_adapter.persist_instance_health(d, inst, 't'); d.commit()
+    assert inst.last_ha_backup_at == datetime(2026, 12, 2, 5, 30), 'an empty list must not erase a known time'
+
+
+def test_serialized_instance_exposes_the_latest_ha_backup(db):
+    from datetime import datetime
+    from fleet_manager.app import serialize_instance
+    d, inst = db
+    assert serialize_instance(inst)['last_ha_backup_at'] is None
+    inst.last_ha_backup_at = datetime(2026, 12, 2, 5, 30); d.commit()
+    assert serialize_instance(inst)['last_ha_backup_at'] == '2026-12-02T05:30:00Z'
+
+
+def test_migration_adds_the_latest_backup_column():
+    from sqlalchemy import create_engine, text
+    e = create_engine('sqlite://')
+    with e.begin() as c:
+        c.execute(text('CREATE TABLE instances (id INTEGER PRIMARY KEY)'))
+    migrate_instance_columns(e)
+    with e.begin() as c:
+        assert 'last_ha_backup_at' in {r[1] for r in c.execute(text('PRAGMA table_info(instances)'))}
