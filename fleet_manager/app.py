@@ -90,6 +90,7 @@ LOGIN_FAILURES: dict[str, list[datetime]] = defaultdict(list)
 LOGIN_MAX_FAILURES = 5
 LOGIN_WINDOW = timedelta(minutes=15)
 LOGIN_MAX_KEYS = 5000   # cap the in-memory table so a flood of made-up identities cannot grow it without limit
+_LOGIN_LOCKS = [__import__('threading').Lock() for _ in range(64)]
 LOGIN_MAX_IDENTITY = 320   # longest legal email address; anything longer is not a real login
 
 class LoginIn(BaseModel):
@@ -598,23 +599,26 @@ def ready(db: Session = Depends(get_db)):
 def login(data: LoginIn, response: Response, request: Request, db: Session = Depends(get_db)):
     # Key on the same normalised identity the lookup below uses, so padding or re-casing cannot buy a fresh counter.
     key=f'{request.client.host if request.client else "unknown"}:{data.email.strip().lower()}'
-    cutoff=datetime.now(timezone.utc)-LOGIN_WINDOW
-    LOGIN_FAILURES[key]=[t for t in LOGIN_FAILURES[key] if t>cutoff]
-    if len(LOGIN_FAILURES) >= LOGIN_MAX_KEYS:
-        # Drop expired and empty entries first; if still over, drop the oldest UNLOCKED ones. A locked-out identity is never evicted.
-        for k in [k for k, v in LOGIN_FAILURES.items() if not [t for t in v if t > cutoff]]:
-            LOGIN_FAILURES.pop(k, None)
-        for k in sorted((k for k, v in LOGIN_FAILURES.items() if len(v) < LOGIN_MAX_FAILURES), key=lambda k: LOGIN_FAILURES[k][-1])[:max(0, len(LOGIN_FAILURES) - (LOGIN_MAX_KEYS - 1))]:
-            LOGIN_FAILURES.pop(k, None)
-    if len(LOGIN_FAILURES[key]) >= LOGIN_MAX_FAILURES:
-        audit(db, action='login_rate_limited', resource_type='auth', result='blocked', metadata={'email': data.email}); db.commit()
-        raise HTTPException(429, 'Too many failed login attempts; try again later')
-    login_id = data.email.strip().lower()
-    user=db.query(User).filter(or_(User.email == login_id, User.username == data.email.strip())).one_or_none()
-    if not user or not user.is_active or not verify_password(user.password_hash, data.password):
-        LOGIN_FAILURES[key].append(datetime.now(timezone.utc))
-        audit(db, action='failed_login', resource_type='auth', result='failed', metadata={'email': data.email}); db.commit()
-        raise HTTPException(401, 'Invalid email or password')
+    # Serialise attempts for one identity. Without this, N parallel guesses all pass the failure-count check before any of
+    # them records a failure (password hashing is slow), so the lockout limit is bypassed by a burst. Striped, so memory is fixed.
+    with _LOGIN_LOCKS[hash(key) % len(_LOGIN_LOCKS)]:
+        cutoff=datetime.now(timezone.utc)-LOGIN_WINDOW
+        LOGIN_FAILURES[key]=[t for t in LOGIN_FAILURES[key] if t>cutoff]
+        if len(LOGIN_FAILURES) >= LOGIN_MAX_KEYS:
+            # Drop expired and empty entries first; if still over, drop the oldest UNLOCKED ones. A locked-out identity is never evicted.
+            for k in [k for k, v in LOGIN_FAILURES.items() if not [t for t in v if t > cutoff]]:
+                LOGIN_FAILURES.pop(k, None)
+            for k in sorted((k for k, v in LOGIN_FAILURES.items() if len(v) < LOGIN_MAX_FAILURES), key=lambda k: LOGIN_FAILURES[k][-1])[:max(0, len(LOGIN_FAILURES) - (LOGIN_MAX_KEYS - 1))]:
+                LOGIN_FAILURES.pop(k, None)
+        if len(LOGIN_FAILURES[key]) >= LOGIN_MAX_FAILURES:
+            audit(db, action='login_rate_limited', resource_type='auth', result='blocked', metadata={'email': data.email}); db.commit()
+            raise HTTPException(429, 'Too many failed login attempts; try again later')
+        login_id = data.email.strip().lower()
+        user=db.query(User).filter(or_(User.email == login_id, User.username == data.email.strip())).one_or_none()
+        if not user or not user.is_active or not verify_password(user.password_hash, data.password):
+            LOGIN_FAILURES[key].append(datetime.now(timezone.utc))
+            audit(db, action='failed_login', resource_type='auth', result='failed', metadata={'email': data.email}); db.commit()
+            raise HTTPException(401, 'Invalid email or password')
     LOGIN_FAILURES.pop(key, None)
     s=create_session(db,user); audit(db, action='login', resource_type='auth', actor_user_id=user.id); db.commit()
     response.set_cookie(SESSION_COOKIE, s.id, httponly=True, samesite='lax', secure=request_is_https(request), max_age=43200)
