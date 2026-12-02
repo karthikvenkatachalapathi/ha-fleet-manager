@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const lines = fs.readFileSync(path.join(__dirname,'../fleet_manager/static/index.html'),'utf8').split('\n');
-const wanted = ['function lastBulkResult(', 'function bulkIsActive(', 'function bulkOutcomeHtml(', 'let bulkPollInFlight=', 'async function pollBulkJob(', 'function summaryText('];
+const wanted = ['function lastBulkResult(', 'function bulkIsActive(', 'function bulkRowsHtml(', 'function bulkOutcomeHtml(', 'let bulkPollInFlight=', 'async function pollBulkJob(', 'function summaryText('];
 const code = wanted.map(start => lines.find(line=>line.startsWith(start))).join('\n');
 function fixture(api) {
   const storage = new Map(); const timers=[]; let loaded=0, rendered=0;

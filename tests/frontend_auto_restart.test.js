@@ -16,7 +16,7 @@ test('the switch explains that Core restarts are already automatic and that a ho
 });
 
 test('the batch banner says what is happening and when the user is needed', () => {
-  for (const text of ['Restarting to continue your updates', 'Batch needs you: a host reboot is required', 'Batch needs you: a restart did not finish', 'Turn on automatic reboot for this home (Edit instance), or reboot it yourself.', 'Fleet Manager will not restart it again by itself.']) {
+  for (const text of ['Restarting to continue your updates', 'Updates need you', 'Turn on automatic reboot for this home (Edit instance), or reboot it yourself.', 'Fleet Manager will not restart it again by itself.']) {
     assert.ok(html.includes(text), text);
   }
   for (const reason of ['restarting_to_continue', 'waiting_for_host_reboot_approval', 'restart_did_not_clear_hold', 'restart_outcome_unknown']) {
