@@ -806,7 +806,7 @@ def test_ui_fast_initial_load_and_pwa_assets_present():
     assert '<link rel="manifest" href="/manifest.webmanifest">' in html
     assert 'mobile-web-app-capable' in html
     assert "navigator.serviceWorker.register('/sw.js')" in html
-    assert "const basePages=['Updates','Repairs','Recent activity','Settings'];" in html
+    assert "const basePages=['Updates','Repairs','Backups','Recent activity','Settings'];" in html
     assert "function initFleetController(){fleetController=FleetRefresh.createFleetRefreshController" in html
     assert "async function refreshInitialFleet(){" in html
     assert "intervalMs:30000" in html

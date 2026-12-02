@@ -1067,7 +1067,9 @@ def create_instance_backup(db: Session, inst: Instance, *, actor: str = 'user') 
         op.status = 'verification_pending' if ambiguous else 'failed'
         op.state = op.status
         op.ended_at = None if ambiguous else rec.completed_at
-        op.error_code = type(exc).__name__; op.error_message = safe_exception_message(exc)
+        # A backup that may still be running is not an error: keep the evidence in details, show nothing red.
+        op.error_code = type(exc).__name__; op.error_message = None if ambiguous else safe_exception_message(exc)
+        op.state = 'Waiting for Home Assistant to confirm the backup' if ambiguous else op.state
         details['error'] = {'type': type(exc).__name__, 'message': safe_exception_message(exc)}
         if not ambiguous:
             create_notification(db, severity='warning', title=f'Home Assistant backup unavailable: {inst.friendly_name}', body=safe_exception_message(exc), instance_id=inst.id)

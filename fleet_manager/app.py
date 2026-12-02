@@ -20,7 +20,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.gzip import GZipMiddleware
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from sqlalchemy import text
-from sqlalchemy import or_, update
+from sqlalchemy import and_, or_, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 from .db import Base, engine, get_db, SessionLocal
@@ -209,6 +209,9 @@ def ensure_app_defaults(db: Session):
             sched.name = 'Fleet update check'
             if sched.cron == '0 */6 * * *':
                 sched.cron = 'every 6h'
+    # Read-only check of every home. Without it a home stays "restarting"/"offline" until someone clicks Check now.
+    if not db.query(Schedule).filter(Schedule.kind == 'update_discovery').first():
+        db.add(Schedule(name='Home check', kind='update_discovery', cron='every 15m', enabled=True))
     defaults = {
         'auto_update_policy': {'auto_execute_enabled': True, 'excluded_categories': ['Core','OS','Supervisor','Firmware'], 'excluded_stacks': ['router','zigbee','z-wave','matter','thread'], 'safe_categories': ['Add-on','HACS','Update Entity'], 'requires_public_release_notes': True, 'block_on_breaking_or_action_required': True, 'core_haos_manual_only': True},
         'oidc_settings': {'enabled': False, 'issuer_url': '', 'client_id': '', 'client_secret': '', 'scopes': 'openid email profile', 'button_label': 'Sign in with SSO', 'trust_unverified_email': False},
@@ -1297,7 +1300,7 @@ def fix_repair(data: RepairFixIn, s=Depends(csrf), db: Session = Depends(get_db)
         if op is not None:
             op.status='outcome_unknown'; op.state='outcome_unknown'; op.error_code=type(exc).__name__; op.error_message=safe_exception_message(exc); op.ended_at=now()
         audit(db, action='repair_fix_failed', resource_type='repair', actor_user_id=s.user_id, resource_id=data.issue_id, instance_id=inst.id, result='failed', metadata={'domain': data.domain, 'issue_id': data.issue_id, 'error': type(exc).__name__, 'operation_id': op.id if op is not None else None})
-        db.commit(); raise HTTPException(502, f'Repair action failed ({type(exc).__name__})')
+        db.commit(); raise HTTPException(502, f'The repair did not go through. {safe_exception_message(exc)}')
 
 def refresh_pending_update_snapshot(db: Session, update: UpdateRecord, inst: Instance | None):
     """Refresh one pending update entity so progress/version shown in the UI is not stale DB data."""
@@ -1529,6 +1532,39 @@ def resolve_operation_holds_bulk(data: OperationBulkResolveIn, s=Depends(csrf), 
     return {'ok': True, 'cleared': cleared, 'skipped': skipped}
 
 
+class ClearErrorsIn(BaseModel):
+    note: str = 'Fresh start: cleared all old errors'
+
+
+@app.post('/api/operations/clear-errors')
+def clear_old_errors(data: ClearErrorsIn | None = None, s=Depends(csrf), db: Session = Depends(get_db)):
+    """Admin fresh start. Marks every failed or unconfirmed task as dismissed and acknowledges open notices, in
+    Fleet Manager's own records only. Never contacts Home Assistant and never touches running work or backup files.
+    Each home is re-read by the scheduled home check, so anything still wrong shows up again on its own."""
+    require_permission(s, 'manage_application_settings')
+    note = ((data.note if data else '') or 'Fresh start: cleared all old errors').strip()[:300]
+    rows = db.query(Operation).filter(or_(
+        Operation.status.in_(tuple(UNRESOLVED_HOLD_STATUSES)),
+        and_(Operation.status == 'failed', or_(Operation.error_code.is_(None), Operation.error_code != 'operator_resolved')))).all()
+    cleared, ids = 0, []
+    for op in rows:
+        before = op.status
+        won = db.execute(update(Operation).where(Operation.id == op.id, Operation.status == before).values(
+            status=HOLD_RESOLUTIONS['dismissed'], state='Resolved by operator (dismissed)', ended_at=now(),
+            error_code='operator_resolved', error_message=None)).rowcount
+        if won != 1:
+            continue
+        cleared += 1; ids.append(op.id)
+    acked = 0
+    ts = now()
+    for n in db.query(Notification).filter(Notification.status == 'open').all():
+        n.status = 'acknowledged'; n.acknowledged_at = ts; acked += 1
+    audit(db, action='errors_cleared', resource_type='operation', actor_user_id=s.user_id,
+          metadata={'operations': cleared, 'notifications': acked, 'ids': ids[:100], 'note': note})
+    db.commit()
+    return {'ok': True, 'operations': cleared, 'notifications': acked}
+
+
 @app.post('/api/operations/{operation_id}/resolve')
 def resolve_operation_hold(operation_id:int, data: OperationResolveIn, s=Depends(csrf), db: Session = Depends(get_db)):
     """Operator closes an unresolved (ambiguous) operation after checking Home Assistant themselves.
@@ -1583,7 +1619,7 @@ def retry_operation(operation_id:int, s=Depends(csrf), db: Session = Depends(get
         return {'ok': True, 'status': op.status, 'state': op.state, 'operation_id': op.id, 'recovery': op.recovery_action}
     if op.kind == 'backup_create':
         db.commit()
-        raise HTTPException(409, 'Backup outcome is still unverified. Inspect Home Assistant backup history; create a new backup only after confirming no backup was created.')
+        raise HTTPException(409, 'Home Assistant has not confirmed this backup yet. Fleet Manager re-checks every minute. Use Back up now on the Backups page for a new one.')
     details = json.loads(op.details_json or '{}')
     entity = details.get('entity_id')
     if op.kind in {'restart', 'repair_restart', 'repair_reboot'}:
@@ -1668,7 +1704,7 @@ def backup_instance(instance_id:int, s=Depends(csrf), db: Session = Depends(get_
         rec=create_instance_backup(db, inst, actor=f'user:{s.user.email}')
     except OperationBlocked as exc:
         # Another operation is active or unresolved on this home; never send a backup on top of it.
-        raise HTTPException(409, 'Another operation is active or unresolved for this instance; verify Home Assistant before backing up') from exc
+        raise HTTPException(409, 'This home has an unfinished task, so a new backup would pile on top of it. Open Needs you, deal with it, then back up again.') from exc
     details = json.loads(rec.details_json or '{}')
     operation_id = details.get('operation_id')
     op = db.get(Operation, operation_id) if operation_id else None

@@ -15,6 +15,6 @@ test('screen logo uses a compact separately versioned WebP while original remain
 
 test('new controller URL and service worker cache invalidate stale script',()=>{
  const html=fs.readFileSync(path.join(root,'index.html'),'utf8');const sw=fs.readFileSync(path.join(root,'sw.js'),'utf8');
- assert.match(html,/fleet-refresh\.js\?v=41/);assert.match(sw,/fleet-refresh\.js\?v=41/);
- assert.match(sw,/ha-fleet-manager-v41/);assert.match(sw,/ha-fleet-logo-256.webp/);
+ assert.match(html,/fleet-refresh\.js\?v=42/);assert.match(sw,/fleet-refresh\.js\?v=42/);
+ assert.match(sw,/ha-fleet-manager-v42/);assert.match(sw,/ha-fleet-logo-256.webp/);
 });
