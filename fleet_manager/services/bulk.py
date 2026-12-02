@@ -69,9 +69,21 @@ def _save(db, job, summary, *, release=False):
         summary.pop('_lease', None)
 
 
+# Platform updates restart the thing that carries every other update, so within one home they run last, in this order:
+# Supervisor (manages Core and add-ons), then Core, then the host OS. Everything else is rank 0.
+_PLATFORM_RANK = {'Supervisor': 1, 'Core': 2, 'OS': 3}
+
+
+def dispatch_rank(category):
+    return _PLATFORM_RANK.get(category, 0)
+
+
 def enqueue(db, *, update_ids, action, submitter):
     ids = list(dict.fromkeys(update_ids))
     found = {u.id: u for u in db.query(UpdateRecord).filter(UpdateRecord.id.in_(ids)).all()}
+    if action == 'update':
+        # Stable sort: ordinary updates first in the order selected, then Supervisor, Core, OS. Unknown ids stay in place.
+        ids.sort(key=lambda uid: dispatch_rank(found[uid].category) if uid in found else 0)
     batch_id = secrets.token_urlsafe(18)
     job = JobRun(kind='bulk_update', status='queued', started_at=now())
     db.add(job)

@@ -131,7 +131,13 @@ def test_ten_rapid_backup_clicks_on_one_home_never_overlap_two_backup_sends(monk
     sess = _admin('bk')
     db = SessionLocal()
     inst = Instance(friendly_name='StressBk', url='http://stressbk.local', connectivity_state='online', health_state='healthy')
-    db.add(inst); db.flush(); CredentialService().set_instance_token(db, inst.id, 'synthetic-token'); db.commit(); inst_id = inst.id; db.close()
+    db.add(inst); db.flush()
+    # SQLite reuses row ids after a delete, so operations left behind by an earlier test for a since-deleted home can attach to this
+    # new home and (correctly) block every backup. Record what we inherit so a failure says so, then start from a clean slate.
+    inherited = [(o.id, o.kind, o.status) for o in db.query(Operation).filter(Operation.instance_id == inst.id).all()]
+    db.query(Operation).filter(Operation.instance_id == inst.id).delete(synchronize_session=False)
+    CredentialService().set_instance_token(db, inst.id, 'synthetic-token'); db.commit(); inst_id = inst.id; db.close()
+    print('inherited stale operations:', inherited)
     sends = []; gate = threading.Lock(); live = [0]; peak = [0]
     class FakeHA:
         def __init__(self, *a, **k): pass
@@ -150,7 +156,7 @@ def test_ten_rapid_backup_clicks_on_one_home_never_overlap_two_backup_sends(monk
             try:
                 return _client_call(sess, 'POST', f'/api/instances/{inst_id}/backup').status_code
             except Exception as exc:
-                return type(exc).__name__
+                return f'{type(exc).__name__}: {str(exc)[:80]}'
         with ThreadPoolExecutor(10) as ex:
             codes = list(ex.map(go, range(10)))
         # Clicks that arrive after a backup finished are legitimate new backups; two sends must never overlap.
