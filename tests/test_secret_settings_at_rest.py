@@ -99,3 +99,31 @@ def test_non_secret_keys_are_untouched(db):
     from fleet_manager.app import load_json_setting, save_json_setting
     save_json_setting(db, 'auto_update_policy', load_json_setting(db, 'auto_update_policy', {}), 'x'); db.commit()
     assert 'enc:v1:' not in _raw(db, 'auto_update_policy')
+
+
+def test_oidc_client_secret_stored_encrypted_by_an_earlier_build_is_decrypted_for_the_token_exchange():
+    """Regression: a database whose oidc_settings.client_secret was already encrypted must still load the
+    plaintext, otherwise the ciphertext is sent to the identity provider and the token exchange gets HTTP 400."""
+    from fleet_manager.app import startup_init, load_json_setting, save_json_setting
+    from fleet_manager.services.secret_settings import encrypt_value, is_encrypted
+    startup_init()
+    d = SessionLocal()
+    row = d.query(PolicySetting).filter_by(key='oidc_settings').one_or_none()
+    saved = row.value_json if row else None
+    try:
+        stored = {'enabled': True, 'issuer_url': 'https://idp.example/', 'client_id': 'cid',
+                  'client_secret': encrypt_value('oidc_settings', 'client_secret', 'REAL-SECRET-777')}
+        assert is_encrypted(stored['client_secret'])
+        if row is None:
+            from fleet_manager.models import PolicySetting as P
+            row = P(key='oidc_settings', value_json='{}'); d.add(row)
+        row.value_json = json.dumps(stored); d.commit()
+        loaded = load_json_setting(d, 'oidc_settings', {})
+        assert loaded['client_secret'] == 'REAL-SECRET-777'
+        save_json_setting(d, 'oidc_settings', {**loaded, 'client_secret': 'NEW-SECRET-888'}, "oidc"); d.commit()
+        assert load_json_setting(d, 'oidc_settings', {})['client_secret'] == 'NEW-SECRET-888'
+    finally:
+        r = d.query(PolicySetting).filter_by(key='oidc_settings').one_or_none()
+        if r is not None and saved is not None:
+            r.value_json = saved; d.commit()
+        d.close()

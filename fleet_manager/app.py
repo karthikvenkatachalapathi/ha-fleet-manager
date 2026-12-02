@@ -132,6 +132,7 @@ class OidcSettingsIn(BaseModel):
     clear_client_secret: bool | None = None
     scopes: str | None = None
     button_label: str | None = None
+    trust_unverified_email: bool | None = None
 class ScheduleIn(BaseModel):
     name: str | None = None
     kind: str | None = None
@@ -197,7 +198,7 @@ def ensure_app_defaults(db: Session):
                 sched.cron = 'every 6h'
     defaults = {
         'auto_update_policy': {'auto_execute_enabled': True, 'excluded_categories': ['Core','OS','Supervisor','Firmware'], 'excluded_stacks': ['router','zigbee','z-wave','matter','thread'], 'safe_categories': ['Add-on','HACS','Update Entity'], 'requires_public_release_notes': True, 'block_on_breaking_or_action_required': True, 'core_haos_manual_only': True},
-        'oidc_settings': {'enabled': False, 'issuer_url': '', 'client_id': '', 'client_secret': '', 'scopes': 'openid email profile', 'button_label': 'Sign in with SSO'},
+        'oidc_settings': {'enabled': False, 'issuer_url': '', 'client_id': '', 'client_secret': '', 'scopes': 'openid email profile', 'button_label': 'Sign in with SSO', 'trust_unverified_email': False},
         'notification_settings': {'ntfy_enabled': False, 'ntfy_url': '', 'ntfy_topic': '', 'ntfy_token': '', 'pushover_enabled': False, 'pushover_user_key': '', 'pushover_app_token': '', 'email_enabled': False, 'email_to': '', 'email_from': '', 'smtp_host': '', 'smtp_port': 587, 'smtp_username': '', 'smtp_password': '', 'telegram_enabled': False, 'telegram_bot_token': '', 'telegram_chat_id': ''},
     }
     for key, value in defaults.items():
@@ -500,10 +501,10 @@ def save_json_setting(db: Session, key: str, value: dict, description: str):
     return row
 
 def default_oidc_settings() -> dict:
-    return {'enabled': False, 'issuer_url': '', 'client_id': '', 'client_secret': '', 'scopes': 'openid email profile', 'button_label': 'Sign in with SSO'}
+    return {'enabled': False, 'issuer_url': '', 'client_id': '', 'client_secret': '', 'scopes': 'openid email profile', 'button_label': 'Sign in with SSO', 'trust_unverified_email': False}
 
 def serialize_oidc_settings(value: dict) -> dict:
-    return {k: value.get(k, default_oidc_settings()[k]) for k in ['enabled','issuer_url','client_id','scopes','button_label']} | {'client_secret_configured': bool(value.get('client_secret'))}
+    return {k: value.get(k, default_oidc_settings()[k]) for k in ['enabled','issuer_url','client_id','scopes','button_label','trust_unverified_email']} | {'client_secret_configured': bool(value.get('client_secret'))}
 
 def default_notification_settings() -> dict:
     return {'ntfy_enabled': False, 'ntfy_url': '', 'ntfy_topic': '', 'ntfy_token': '', 'pushover_enabled': False, 'pushover_user_key': '', 'pushover_app_token': '', 'email_enabled': False, 'email_to': '', 'email_from': '', 'smtp_host': '', 'smtp_port': 587, 'smtp_username': '', 'smtp_password': '', 'telegram_enabled': False, 'telegram_bot_token': '', 'telegram_chat_id': ''}
@@ -648,6 +649,64 @@ def list_users(s=Depends(current_session), db: Session = Depends(get_db)):
     return [serialize_user_admin(u) for u in db.query(User).order_by(User.email).all()]
 
 
+class UserCreateIn(BaseModel):
+    email: str = Field(max_length=320)
+    username: str | None = Field(default=None, max_length=120)
+    display_name: str | None = Field(default=None, max_length=200)
+    role: str = 'read_only'
+    password: str | None = Field(default=None, max_length=1024)
+
+    @model_validator(mode='after')
+    def _valid(self):
+        self.email = self.email.strip().lower()
+        if not self.email or '@' not in self.email or ' ' in self.email:
+            raise ValueError('A valid email address is required')
+        if self.role not in PERMISSIONS:
+            raise ValueError('Unknown role')
+        if self.password is not None and len(self.password) < 12:
+            raise ValueError('Password must be at least 12 characters')
+        return self
+
+
+class UserPasswordIn(BaseModel):
+    password: str = Field(min_length=12, max_length=1024)
+
+
+@app.post('/api/users')
+def create_user_admin(data: UserCreateIn, s=Depends(csrf), db: Session = Depends(get_db)):
+    """Admin creates an account. With no password the account is SSO-only (unusable random password)."""
+    require_permission(s, 'manage_users')
+    username = (data.username or '').strip() or None
+    if db.query(User).filter(User.email == data.email).one_or_none():
+        raise HTTPException(409, 'A user with this email already exists')
+    if username and db.query(User).filter(User.username == username).one_or_none():
+        raise HTTPException(409, 'Username is already in use')
+    user = User(email=data.email, username=username, display_name=(data.display_name or '').strip() or None,
+                password_hash=ph.hash(data.password or secrets.token_urlsafe(32)), role=data.role, is_active=True)
+    db.add(user)
+    db.flush()
+    after = serialize_user_admin(user)
+    audit(db, action='user_created', resource_type='user', actor_user_id=s.user_id, resource_id=user.id, after=after,
+          metadata={'sign_in': 'password' if data.password else 'sso_only'})
+    db.commit()
+    return after
+
+
+@app.post('/api/users/{user_id}/password')
+def reset_user_password(user_id: int, data: UserPasswordIn, s=Depends(csrf), db: Session = Depends(get_db)):
+    """Admin sets a new password and ends every session of that user."""
+    require_permission(s, 'manage_users')
+    user = db.get(User, user_id)
+    if not user:
+        raise HTTPException(404, 'User not found')
+    user.password_hash = ph.hash(data.password)
+    for sess in db.query(AppSession).filter(AppSession.user_id == user.id, AppSession.revoked_at.is_(None)).all():
+        sess.revoked_at = now()
+    audit(db, action='user_password_reset', resource_type='user', actor_user_id=s.user_id, resource_id=user.id)
+    db.commit()
+    return serialize_user_admin(user)
+
+
 @app.patch('/api/users/{user_id}')
 def update_user_admin(user_id: int, data: UserAdminIn, s=Depends(csrf), db: Session = Depends(get_db)):
     require_permission(s, 'manage_users')
@@ -730,7 +789,7 @@ def update_oidc_settings(data: OidcSettingsIn, s=Depends(csrf), db: Session = De
     require_permission(s, 'manage_application_settings')
     value = load_json_setting(db, 'oidc_settings', default_oidc_settings())
     before = serialize_oidc_settings(value)
-    for key in ['enabled', 'issuer_url', 'client_id', 'scopes', 'button_label']:
+    for key in ['enabled', 'issuer_url', 'client_id', 'scopes', 'button_label', 'trust_unverified_email']:
         incoming = getattr(data, key)
         if incoming is not None:
             value[key] = incoming.strip() if isinstance(incoming, str) else incoming
@@ -854,7 +913,12 @@ def oidc_callback(request: Request, code: str | None = None, state: str | None =
     email = (profile.get('email') or profile.get('preferred_username') or '').strip().lower()
     if not email or '@' not in email:
         raise HTTPException(403, 'OIDC profile did not provide an email address')
-    if profile.get('email_verified') is False:
+    trusted_unverified = False
+    if profile.get('email_verified') is False and value.get('trust_unverified_email'):
+        # An administrator has chosen to trust this provider's email addresses even when it reports them unverified.
+        # Sign-in still never creates an account; the match is only against an existing user.
+        trusted_unverified = True
+    elif profile.get('email_verified') is False:
         audit(db, action='oidc_login_denied', resource_type='auth', result='failed', metadata={'reason': 'email_not_verified'})
         db.commit()
         return oidc_error_page('Your identity provider reports this email address as unverified, so sign-in was refused.', status_code=403)
@@ -867,7 +931,7 @@ def oidc_callback(request: Request, code: str | None = None, state: str | None =
     elif profile.get('name') and not user.display_name:
         user.display_name = profile.get('name')
     sess = create_session(db, user)
-    audit(db, action='oidc_login', resource_type='auth', actor_user_id=user.id, metadata={'issuer': value.get('issuer_url')})
+    audit(db, action='oidc_login', resource_type='auth', actor_user_id=user.id, metadata={'issuer': value.get('issuer_url'), **({'trusted_unverified_email': True} if trusted_unverified else {})})
     db.commit()
     redirect = RedirectResponse('/', status_code=302)
     redirect.set_cookie(SESSION_COOKIE, sess.id, httponly=True, samesite='lax', secure=request.url.scheme == 'https', max_age=43200)
@@ -1394,6 +1458,44 @@ class OperationResolveIn(BaseModel):
     note: str
 
 HOLD_RESOLUTIONS = {'verified_succeeded': 'succeeded', 'verified_failed': 'failed', 'dismissed': 'failed'}
+
+class OperationBulkResolveIn(BaseModel):
+    operation_ids: list[int] = Field(min_length=1, max_length=500)
+    resolution: str
+    note: str = Field(min_length=1, max_length=500)
+
+
+@app.post('/api/operations/resolve-bulk')
+def resolve_operation_holds_bulk(data: OperationBulkResolveIn, s=Depends(csrf), db: Session = Depends(get_db)):
+    """Admin dismisses many unresolved holds at once. Only 'dismissed' is allowed: a bulk action cannot truthfully claim
+    anyone verified each home. Never contacts Home Assistant. One audit row per operation. Ids that are not unresolved
+    (or do not exist) are skipped and reported, never errors."""
+    require_permission(s, 'manage_application_settings')
+    if data.resolution != 'dismissed':
+        raise HTTPException(422, "Bulk clear only supports 'dismissed'; verify individual holds one at a time")
+    note = data.note.strip()
+    if not note:
+        raise HTTPException(422, 'A note is required')
+    cleared, skipped = 0, []
+    for oid in dict.fromkeys(data.operation_ids):
+        op = db.get(Operation, oid)
+        if not op:
+            skipped.append({'operation_id': oid, 'reason': 'not found'}); continue
+        if op.status not in UNRESOLVED_HOLD_STATUSES:
+            skipped.append({'operation_id': oid, 'reason': f'already {op.status}'}); continue
+        before = op.status
+        op.status = HOLD_RESOLUTIONS['dismissed']
+        op.state = 'Resolved by operator (dismissed)'
+        op.ended_at = now()
+        op.error_code = 'operator_resolved'
+        op.error_message = safe_exception_message(Exception(note[:300]))
+        audit(db, action='operation_hold_resolved', resource_type='operation', actor_user_id=s.user_id, resource_id=str(op.id),
+              instance_id=op.instance_id, request_id=op.request_id, before={'status': before}, after={'status': op.status},
+              metadata={'resolution': 'dismissed', 'note': note[:500], 'kind': op.kind, 'bulk': True})
+        cleared += 1
+    db.commit()
+    return {'ok': True, 'cleared': cleared, 'skipped': skipped}
+
 
 @app.post('/api/operations/{operation_id}/resolve')
 def resolve_operation_hold(operation_id:int, data: OperationResolveIn, s=Depends(csrf), db: Session = Depends(get_db)):

@@ -95,3 +95,45 @@ def test_deactivated_account_gets_no_usable_session_through_oidc(appmod, monkeyp
     cookie = r.cookies.get(appmod.SESSION_COOKIE)
     if cookie:
         assert TestClient(appmod.app).get('/api/user/settings', cookies={appmod.SESSION_COOKIE: cookie}).status_code == 401
+
+
+def _set_trust(value):
+    db = SessionLocal()
+    row = db.query(PolicySetting).filter_by(key='oidc_settings').one()
+    cfg = json.loads(row.value_json); cfg['trust_unverified_email'] = value; row.value_json = json.dumps(cfg); db.commit(); db.close()
+
+
+def test_trust_unverified_email_is_off_by_default(appmod):
+    db = SessionLocal()
+    try:
+        assert appmod.serialize_oidc_settings(appmod.load_json_setting(db, 'oidc_settings', appmod.default_oidc_settings()))['trust_unverified_email'] is False
+    finally:
+        db.close()
+
+
+def test_admin_trusted_unverified_email_signs_in_an_existing_account_and_is_audited(appmod, monkeypatch):
+    from fleet_manager.models import AuditEvent
+    db = SessionLocal(); db.add(User(email='owner@example.local', username='owner', password_hash='x', role='admin')); db.commit(); db.close()
+    _set_trust(True)
+    _provider(monkeypatch, appmod, {'email': 'owner@example.local', 'email_verified': False})
+    r = _callback(appmod)
+    assert r.status_code == 302 and 'set-cookie' in {k.lower() for k in r.headers}
+    db = SessionLocal()
+    try:
+        ev = db.query(AuditEvent).filter(AuditEvent.action == 'oidc_login').order_by(AuditEvent.id.desc()).first()
+        assert 'trusted_unverified_email' in (ev.metadata_json or '')
+    finally:
+        db.close()
+
+
+def test_trusting_unverified_email_still_never_creates_an_account(appmod, monkeypatch):
+    _set_trust(True)
+    _provider(monkeypatch, appmod, {'email': 'stranger@elsewhere.example', 'email_verified': False})
+    r = _callback(appmod)
+    assert r.status_code == 403 and _get('stranger@elsewhere.example') is None
+
+
+def test_settings_route_saves_trust_flag_for_admins_only_and_audits_it(appmod):
+    from fleet_manager.models import AuditEvent
+    c = TestClient(appmod.app)
+    assert c.patch('/api/oidc/settings', json={'trust_unverified_email': True}).status_code in (401, 403)
