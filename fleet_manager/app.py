@@ -132,6 +132,7 @@ class OidcSettingsIn(BaseModel):
     clear_client_secret: bool | None = None
     scopes: str | None = None
     button_label: str | None = None
+    trust_unverified_email: bool | None = None
 class ScheduleIn(BaseModel):
     name: str | None = None
     kind: str | None = None
@@ -197,7 +198,7 @@ def ensure_app_defaults(db: Session):
                 sched.cron = 'every 6h'
     defaults = {
         'auto_update_policy': {'auto_execute_enabled': True, 'excluded_categories': ['Core','OS','Supervisor','Firmware'], 'excluded_stacks': ['router','zigbee','z-wave','matter','thread'], 'safe_categories': ['Add-on','HACS','Update Entity'], 'requires_public_release_notes': True, 'block_on_breaking_or_action_required': True, 'core_haos_manual_only': True},
-        'oidc_settings': {'enabled': False, 'issuer_url': '', 'client_id': '', 'client_secret': '', 'scopes': 'openid email profile', 'button_label': 'Sign in with SSO'},
+        'oidc_settings': {'enabled': False, 'issuer_url': '', 'client_id': '', 'client_secret': '', 'scopes': 'openid email profile', 'button_label': 'Sign in with SSO', 'trust_unverified_email': False},
         'notification_settings': {'ntfy_enabled': False, 'ntfy_url': '', 'ntfy_topic': '', 'ntfy_token': '', 'pushover_enabled': False, 'pushover_user_key': '', 'pushover_app_token': '', 'email_enabled': False, 'email_to': '', 'email_from': '', 'smtp_host': '', 'smtp_port': 587, 'smtp_username': '', 'smtp_password': '', 'telegram_enabled': False, 'telegram_bot_token': '', 'telegram_chat_id': ''},
     }
     for key, value in defaults.items():
@@ -500,10 +501,10 @@ def save_json_setting(db: Session, key: str, value: dict, description: str):
     return row
 
 def default_oidc_settings() -> dict:
-    return {'enabled': False, 'issuer_url': '', 'client_id': '', 'client_secret': '', 'scopes': 'openid email profile', 'button_label': 'Sign in with SSO'}
+    return {'enabled': False, 'issuer_url': '', 'client_id': '', 'client_secret': '', 'scopes': 'openid email profile', 'button_label': 'Sign in with SSO', 'trust_unverified_email': False}
 
 def serialize_oidc_settings(value: dict) -> dict:
-    return {k: value.get(k, default_oidc_settings()[k]) for k in ['enabled','issuer_url','client_id','scopes','button_label']} | {'client_secret_configured': bool(value.get('client_secret'))}
+    return {k: value.get(k, default_oidc_settings()[k]) for k in ['enabled','issuer_url','client_id','scopes','button_label','trust_unverified_email']} | {'client_secret_configured': bool(value.get('client_secret'))}
 
 def default_notification_settings() -> dict:
     return {'ntfy_enabled': False, 'ntfy_url': '', 'ntfy_topic': '', 'ntfy_token': '', 'pushover_enabled': False, 'pushover_user_key': '', 'pushover_app_token': '', 'email_enabled': False, 'email_to': '', 'email_from': '', 'smtp_host': '', 'smtp_port': 587, 'smtp_username': '', 'smtp_password': '', 'telegram_enabled': False, 'telegram_bot_token': '', 'telegram_chat_id': ''}
@@ -788,7 +789,7 @@ def update_oidc_settings(data: OidcSettingsIn, s=Depends(csrf), db: Session = De
     require_permission(s, 'manage_application_settings')
     value = load_json_setting(db, 'oidc_settings', default_oidc_settings())
     before = serialize_oidc_settings(value)
-    for key in ['enabled', 'issuer_url', 'client_id', 'scopes', 'button_label']:
+    for key in ['enabled', 'issuer_url', 'client_id', 'scopes', 'button_label', 'trust_unverified_email']:
         incoming = getattr(data, key)
         if incoming is not None:
             value[key] = incoming.strip() if isinstance(incoming, str) else incoming
@@ -912,7 +913,12 @@ def oidc_callback(request: Request, code: str | None = None, state: str | None =
     email = (profile.get('email') or profile.get('preferred_username') or '').strip().lower()
     if not email or '@' not in email:
         raise HTTPException(403, 'OIDC profile did not provide an email address')
-    if profile.get('email_verified') is False:
+    trusted_unverified = False
+    if profile.get('email_verified') is False and value.get('trust_unverified_email'):
+        # An administrator has chosen to trust this provider's email addresses even when it reports them unverified.
+        # Sign-in still never creates an account; the match is only against an existing user.
+        trusted_unverified = True
+    elif profile.get('email_verified') is False:
         audit(db, action='oidc_login_denied', resource_type='auth', result='failed', metadata={'reason': 'email_not_verified'})
         db.commit()
         return oidc_error_page('Your identity provider reports this email address as unverified, so sign-in was refused.', status_code=403)
@@ -925,7 +931,7 @@ def oidc_callback(request: Request, code: str | None = None, state: str | None =
     elif profile.get('name') and not user.display_name:
         user.display_name = profile.get('name')
     sess = create_session(db, user)
-    audit(db, action='oidc_login', resource_type='auth', actor_user_id=user.id, metadata={'issuer': value.get('issuer_url')})
+    audit(db, action='oidc_login', resource_type='auth', actor_user_id=user.id, metadata={'issuer': value.get('issuer_url'), **({'trusted_unverified_email': True} if trusted_unverified else {})})
     db.commit()
     redirect = RedirectResponse('/', status_code=302)
     redirect.set_cookie(SESSION_COOKIE, sess.id, httponly=True, samesite='lax', secure=request.url.scheme == 'https', max_age=43200)

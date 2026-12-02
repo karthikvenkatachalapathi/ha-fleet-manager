@@ -141,3 +141,10 @@ test('reset password form posts to the per-user password route', async () => {
   assert.equal(calls[0][0], '/api/users/7/password');
   assert.equal(calls[0][1].body.password, 'brand-new-password-1');
 });
+
+test('SSO settings have a trust-email checkbox that is saved with the form', () => {
+  const html = require('node:fs').readFileSync(require('node:path').join(__dirname, '..', 'fleet_manager/static/index.html'), 'utf8');
+  assert.ok(html.includes('id="oidcTrustEmail" type="checkbox"'));
+  assert.match(html, /Trust email from this provider/);
+  assert.match(html, /trust_unverified_email:oidcTrustEmail\.checked/);
+});
