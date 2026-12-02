@@ -412,6 +412,8 @@ def migrate_instance_columns(engine) -> None:
         existing = {row[1] for row in conn.execute(text('PRAGMA table_info(instances)')).all()}
         if existing and 'sync_budget_seconds' not in existing:
             conn.execute(text('ALTER TABLE instances ADD COLUMN sync_budget_seconds INTEGER'))
+        if existing and 'backup_availability' not in existing:
+            conn.execute(text("ALTER TABLE instances ADD COLUMN backup_availability VARCHAR(40) NOT NULL DEFAULT 'unknown'"))
 
 
 def migrate_operation_columns(engine):

@@ -49,6 +49,8 @@ class Instance(Base):
     pending_approvals: Mapped[int] = mapped_column(Integer, default=0)
     last_successful_backup: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     backup_compliance_state: Mapped[str] = mapped_column(String(40), default='unknown')
+    # Whether Home Assistant advertises a backup service: 'available', 'not_configured' or 'unknown' (not checked yet).
+    backup_availability: Mapped[str] = mapped_column(String(40), default='unknown', server_default='unknown')
     maintenance_window: Mapped[str | None] = mapped_column(String(200), nullable=True)
     update_policy: Mapped[str] = mapped_column(String(80), default='Manual')
     maintenance_hold: Mapped[bool] = mapped_column(Boolean, default=False)

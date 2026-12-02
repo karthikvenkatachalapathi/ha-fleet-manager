@@ -148,3 +148,21 @@ test('SSO settings have a trust-email checkbox that is saved with the form', () 
   assert.match(html, /Trust email from this provider/);
   assert.match(html, /trust_unverified_email:oidcTrustEmail\.checked/);
 });
+
+test('instance table: Backup button works when available, says not configured when not, and checks live when unknown', () => {
+  const src = line(/function backupCell\(i\)\{.*\n/);
+  const f = new Function('esc', src + '; return backupCell;')(esc);
+  assert.match(f({ id: 5, backup_availability: 'available' }), /onclick="backupOne\(5\)"/);
+  const none = f({ id: 5, backup_availability: 'not_configured' });
+  assert.doesNotMatch(none, /backupOne\(5\)/);
+  assert.match(none, /disabled/);
+  assert.match(none, /Backups are not configured in Home Assistant/);
+  assert.match(f({ id: 5, backup_availability: 'unknown' }), /onclick="backupOne\(5\)"/);
+  assert.match(f({ id: 5 }), /onclick="backupOne\(5\)"/);
+});
+
+test('instance table uses backupCell and detail view states the backup status in words', () => {
+  assert.ok(html.includes('${backupCell(i)}'));
+  assert.match(html, /Backups are not configured in Home Assistant/);
+  assert.match(html, /function backupStatusText\(i\)/);
+});
