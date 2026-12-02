@@ -460,7 +460,7 @@ async def audit_mutating_api_requests(request: Request, call_next):
     return response
 
 def serialize_instance(i: Instance):
-    return {k:getattr(i,k) for k in ['id','friendly_name','url','environment','location','installation_type','ha_core_version','supervisor_version','ha_os_version','connectivity_state','health_state','available_updates','critical_updates','pending_approvals','backup_compliance_state','backup_availability','maintenance_window','update_policy','maintenance_hold'] } | {'auto_host_reboot': bool(i.auto_host_reboot)} | {
+    return {k:getattr(i,k) for k in ['id','friendly_name','url','environment','location','installation_type','ha_core_version','supervisor_version','ha_os_version','connectivity_state','health_state','available_updates','critical_updates','pending_approvals','backup_compliance_state','backup_availability','maintenance_window','update_policy','maintenance_hold'] } | {'auto_host_reboot': bool(i.auto_host_reboot), 'last_ha_backup_at': (i.last_ha_backup_at.isoformat() + 'Z') if i.last_ha_backup_at else None} | {
         'tags':[t for t in i.tags.split(',') if t],
         'credential_configured': True,
         'sync_budget_seconds': i.sync_budget_seconds,

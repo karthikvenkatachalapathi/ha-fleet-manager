@@ -56,6 +56,7 @@ class Instance(Base):
     maintenance_hold: Mapped[bool] = mapped_column(Boolean, default=False)
     # Opt-in: Fleet Manager may reboot the HOST on its own when queued updates are waiting behind a reboot-required hold.
     # Home Assistant Core restarts need no opt-in. Off by default because a host reboot takes the whole home down.
+    last_ha_backup_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     auto_host_reboot: Mapped[bool] = mapped_column(Boolean, default=False, server_default='0')
     # Max seconds one discovery pass may spend on this home. NULL = use the fleet default (120).
     sync_budget_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)

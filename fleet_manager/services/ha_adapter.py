@@ -306,6 +306,33 @@ class HomeAssistantAdapter:
             updates.append({'entity_id':eid,'state':state,'component':title,'installed_version':installed,'available_version':available,'release_url':attrs.get('release_url'),'in_progress':attrs.get('in_progress'),'skipped_version':attrs.get('skipped_version'),'supported_features':attrs.get('supported_features'),'raw':st})
         return updates
 
+def newest_backup_time(info: dict):
+    """Newest backup date Home Assistant reports, whoever made it (the built-in backup, an add-on, a schedule).
+    Read-only. Unparseable rows are ignored; returns None when there is nothing usable."""
+    from datetime import datetime, timezone
+    rows = (info or {}).get('backups') if isinstance(info, dict) else None
+    best = None
+    for row in rows if isinstance(rows, list) else []:
+        raw = row.get('date') if isinstance(row, dict) else None
+        try:
+            when = datetime.fromisoformat(str(raw).replace('Z', '+00:00'))
+        except (TypeError, ValueError):
+            continue
+        when = when.astimezone(timezone.utc).replace(tzinfo=None) if when.tzinfo else when
+        best = when if best is None or when > best else best
+    return best
+
+
+def _record_last_ha_backup(inst: Instance, adapter) -> None:
+    """Never fails the health check and never overwrites a known time with nothing."""
+    try:
+        when = newest_backup_time(adapter.backup_info())
+    except Exception:
+        return
+    if when is not None:
+        inst.last_ha_backup_at = when
+
+
 def _record_backup_availability(inst: Instance, token: str) -> None:
     """Read-only: ask Home Assistant which services it advertises. Never creates a backup. A failed lookup keeps the
     previous answer, so a slow home cannot flip a known state and cannot fail the health check."""
@@ -323,6 +350,7 @@ def persist_instance_health(db: Session, inst: Instance, token: str):
         inst.connectivity_state='online'; inst.health_state='healthy'; inst.ha_core_version=cfg.get('version'); inst.location=inst.location or cfg.get('location_name')
         inst.last_successful_connection=now(); inst.last_successful_auth=now()
         _record_backup_availability(inst, token)
+        _record_last_ha_backup(inst, HomeAssistantAdapter(inst, token))
         return meta
     except PermissionError:
         inst.connectivity_state='auth_failed'; inst.health_state='critical'; inst.last_auth_failure=now(); inst.last_failed_connection=now(); raise

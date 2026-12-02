@@ -23,3 +23,10 @@ test('the batch banner says what is happening and when the user is needed', () =
     assert.ok(html.includes(reason), reason);
   }
 });
+
+test('the instance page shows the latest backup Home Assistant itself reports, including add-on backups', () => {
+  assert.match(html, /function lastHaBackupText\(i\)/);
+  assert.match(html, /Latest backup in Home Assistant: /);
+  assert.match(html, /Includes backups made by add-ons/);
+  assert.match(html, /i\.last_ha_backup_at\?' '\+esc\(lastHaBackupText\(i\)\)/);
+});
