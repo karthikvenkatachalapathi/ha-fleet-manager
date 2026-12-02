@@ -57,8 +57,14 @@ def encrypt_secret_fields(key: str, value: dict) -> dict:
     return {k: (encrypt_value(key, k, v) if k in fields and isinstance(v, str) else v) for k, v in value.items()}
 
 
+# Read-only legacy: an earlier build encrypted oidc_settings.client_secret. This build does not encrypt it
+# (OIDC encryption is a separate decision) but must still read what is already stored, otherwise the
+# ciphertext is sent to the identity provider as the client secret and the token exchange fails with HTTP 400.
+DECRYPT_ONLY_FIELDS: dict[str, frozenset[str]] = {'oidc_settings': frozenset({'client_secret'})}
+
+
 def decrypt_secret_fields(key: str, value: dict) -> dict:
-    fields = SECRET_FIELDS.get(key)
+    fields = SECRET_FIELDS.get(key, frozenset()) | DECRYPT_ONLY_FIELDS.get(key, frozenset())
     if not fields:
         return value
     return {k: (decrypt_value(key, k, v) if k in fields and isinstance(v, str) else v) for k, v in value.items()}
