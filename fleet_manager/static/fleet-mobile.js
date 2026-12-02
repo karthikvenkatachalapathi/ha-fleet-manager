@@ -21,9 +21,9 @@
   content.querySelectorAll('.selectCell input[type=checkbox]').forEach(input=>{if(input.parentElement.tagName!=='LABEL'){const label=document.createElement('label');label.className='mobileCheckbox';label.setAttribute('aria-label','Select update');input.before(label);label.appendChild(input);input.setAttribute('aria-label','Select update')}});
   const tabs=content.querySelector('.settingsTabs');
   if(tabs&&!tabs.querySelector('.mobileSettingsChooser')){
-   const chooser=document.createElement('select');chooser.className='mobileSettingsChooser';chooser.setAttribute('aria-label','Settings section');
+   const chooser=document.createElement('select');chooser.className='mobileSettingsChooser';chooser.setAttribute('aria-label',tabs.dataset.tabLabel||'Settings section');
    tabs.querySelectorAll('.settingsTab').forEach(button=>{const option=document.createElement('option');option.value=button.textContent.trim();option.textContent=option.value;option.selected=button.classList.contains('active');chooser.appendChild(option)});
-   chooser.addEventListener('change',()=>window.setSettingsTab(chooser.value));tabs.appendChild(chooser);
+   const setter=tabs.dataset.tabSetter;chooser.addEventListener('change',()=>setter?window[setter](chooser.value):window.setSettingsTab(chooser.value));tabs.appendChild(chooser);
   }
   const filters=content.querySelector('.filters:has(#fSearch)');
   if(filters&&!filters.querySelector('.mobileFilters')){
