@@ -40,10 +40,12 @@ app.mount('/assets', StaticFiles(directory=ROOT / 'fleet_manager' / 'static'), n
 LOGIN_FAILURES: dict[str, list[datetime]] = defaultdict(list)
 LOGIN_MAX_FAILURES = 5
 LOGIN_WINDOW = timedelta(minutes=15)
+LOGIN_MAX_KEYS = 5000   # cap the in-memory table so a flood of made-up identities cannot grow it without limit
+LOGIN_MAX_IDENTITY = 320   # longest legal email address; anything longer is not a real login
 
 class LoginIn(BaseModel):
-    email: str
-    password: str
+    email: str = Field(max_length=320)
+    password: str = Field(max_length=1024)
 class InstanceIn(BaseModel):
     friendly_name: str = Field(min_length=1, max_length=160)
     url: str
@@ -558,6 +560,12 @@ def login(data: LoginIn, response: Response, request: Request, db: Session = Dep
     key=f'{request.client.host if request.client else "unknown"}:{data.email.strip().lower()}'
     cutoff=datetime.now(timezone.utc)-LOGIN_WINDOW
     LOGIN_FAILURES[key]=[t for t in LOGIN_FAILURES[key] if t>cutoff]
+    if len(LOGIN_FAILURES) >= LOGIN_MAX_KEYS:
+        # Drop expired and empty entries first; if still over, drop the oldest UNLOCKED ones. A locked-out identity is never evicted.
+        for k in [k for k, v in LOGIN_FAILURES.items() if not [t for t in v if t > cutoff]]:
+            LOGIN_FAILURES.pop(k, None)
+        for k in sorted((k for k, v in LOGIN_FAILURES.items() if len(v) < LOGIN_MAX_FAILURES), key=lambda k: LOGIN_FAILURES[k][-1])[:max(0, len(LOGIN_FAILURES) - (LOGIN_MAX_KEYS - 1))]:
+            LOGIN_FAILURES.pop(k, None)
     if len(LOGIN_FAILURES[key]) >= LOGIN_MAX_FAILURES:
         audit(db, action='login_rate_limited', resource_type='auth', result='blocked', metadata={'email': data.email}); db.commit()
         raise HTTPException(429, 'Too many failed login attempts; try again later')

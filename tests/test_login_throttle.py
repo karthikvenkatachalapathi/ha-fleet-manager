@@ -84,3 +84,34 @@ def test_csrf_still_rejects_wrong_and_missing_tokens_and_accepts_right_one(clien
         assert c.patch('/api/users/99999999', json={'role': 'read_only'}, cookies={'hafm_session': sid}, headers=hdr).status_code in (401, 403)
     assert c.patch('/api/users/99999999', json={'role': 'read_only'}, cookies={'hafm_session': sid}, headers={'x-csrf-token': tok}).status_code == 404
     db.close()
+
+
+def test_an_oversized_login_identity_is_rejected_before_it_is_stored(client):
+    c, appmod = client
+    r = c.post('/api/auth/login', json={'email': 'a' * 5000 + '@example.local', 'password': 'x' * 12})
+    assert r.status_code == 422, r.status_code
+    db = SessionLocal()
+    try:
+        biggest = max((len(e.metadata_json or '') for e in db.query(AuditEvent).filter(AuditEvent.action == 'failed_login')), default=0)
+    finally:
+        db.close()
+    assert biggest < 1000, f'an attacker-sized value reached the audit table ({biggest} bytes)'
+
+
+def test_throttle_memory_stays_bounded_under_many_distinct_identities(client, monkeypatch):
+    c, appmod = client
+    monkeypatch.setattr(appmod, 'LOGIN_MAX_KEYS', 40)
+    for i in range(appmod.LOGIN_MAX_KEYS + 300):
+        c.post('/api/auth/login', json={'email': f'ghost{i}@example.local', 'password': 'x' * 12})
+    assert len(appmod.LOGIN_FAILURES) <= appmod.LOGIN_MAX_KEYS
+
+
+def test_bounding_the_table_does_not_free_a_locked_out_identity(client, monkeypatch):
+    c, appmod = client
+    monkeypatch.setattr(appmod, 'LOGIN_MAX_KEYS', 40)
+    for _ in range(appmod.LOGIN_MAX_FAILURES):
+        _try(c, EMAIL)
+    assert _try(c, EMAIL) == 429
+    for i in range(appmod.LOGIN_MAX_KEYS + 50):
+        c.post('/api/auth/login', json={'email': f'noise{i}@example.local', 'password': 'x' * 12})
+    assert _try(c, EMAIL, password='the-real-password-1') == 429
