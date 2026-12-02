@@ -25,7 +25,7 @@ function ui(user, ops, tab) {
 
 test('tabs are exactly the agreed set, Needs attention first', () => {
   const { api } = ui({ role: 'admin', is_admin: true }, [], 'Needs attention');
-  assert.deepEqual(api.ACTIVITY_TABS, ['Needs attention', 'Activity', 'Operations', 'Backups', 'Notifications', 'Audit log']);
+  assert.deepEqual(api.ACTIVITY_TABS, ['Needs attention', 'Bulk updates', 'Activity', 'Operations', 'Backups', 'Notifications', 'Audit log']);
 });
 
 test('Needs attention shows a card per hold with a Clear hold button for admins, in plain words', () => {

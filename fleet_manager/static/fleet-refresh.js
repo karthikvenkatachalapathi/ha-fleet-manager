@@ -77,7 +77,70 @@
     else if(status==='succeeded'){status=action==='skip'?'Skipped':'Verified updated';reason=action==='skip'?'Skip recorded; no installation was performed':'Target version was verified';}
     else if(status==='action_required'){status='Installed — restart required';reason='Installation finished; restart remains a separate action';}
     else if(status==='queued'){status='Queued — not installing';reason='No install has started for this item';}
-    return {name:row?.component||`Update #${item.update}`,home:home?.friendly_name||`Instance #${item.instance}`,status,reason:String(reason).replaceAll('_',' ')};
+    return {name:row?.component||item.component||`Update #${item.update}`,home:home?.friendly_name||item.home||`Instance #${item.instance}`,status,reason:String(reason).replaceAll('_',' ')};
+  }
+
+  // Plain-language view of one batch item. Stages: waiting, installing, checking, done, skipped, resolved, needs_you, blocked, failed.
+  const HOLD_NOW = ['outcome_unknown', 'action_required', 'manual_intervention_required'];
+  function bulkRowView(item, updates, instances, action = 'update', operations) {
+    const base = bulkItemView(item, updates, instances, action);
+    const st = String(item.status || ''), reason = String(item.reason || '');
+    const out = { name: base.name, home: base.home, operation: item.operation || null, holdOperation: null, needsYou: false };
+    const done = (stage, label, explain) => Object.assign(out, { stage, label, explain });
+    const op = item.operation && (operations || []).find(o => Number(o.id) === Number(item.operation));
+    if (['outcome_unknown', 'manual_intervention_required'].includes(st) && op && !HOLD_NOW.includes(op.status)) {
+      return done('resolved', 'Checked by you', 'You looked at Home Assistant and recorded what you found: ' + String(op.state || op.status).replace('Resolved by operator ', '') + '.');
+    }
+    if (st === 'succeeded') return done(action === 'skip' ? 'skipped' : 'done', action === 'skip' ? 'Skipped' : 'Done', action === 'skip' ? 'Skip recorded. Nothing was installed.' : 'Installed, and the new version was confirmed.');
+    if (st === 'reviewed') return done('done', 'Reviewed', 'Checked against policy. Nothing was installed.');
+    if (st === 'action_required') return done('checking', 'Installed, restart pending', 'The update is in. Fleet Manager restarts the home to finish, then continues.');
+    if (['outcome_unknown', 'manual_intervention_required'].includes(st)) {
+      out.needsYou = true; out.holdOperation = item.operation || null;
+      return done('needs_you', 'Needs you', "The update was sent, but Fleet Manager could not confirm it worked. Check " + base.name + " in Home Assistant, then record what you found. Nothing else on this home will start until you do.");
+    }
+    if (['dispatching', 'running', 'accepted'].includes(st)) return done('installing', 'Installing now', 'Sent to Home Assistant. This usually takes a minute or two.');
+    if (['verification_pending', 'reconnecting', 'restarting'].includes(st)) return done('checking', 'Checking it worked', 'Waiting for Home Assistant to report the new version.');
+    if (st === 'waiting_verification' || st === 'queued') {
+      if (reason.startsWith('waiting_for_restart:')) return done('waiting', 'Waiting for restart', 'Another update on this home needs a restart before this one can run.');
+      if (reason.startsWith('restarting_to_continue') || reason === 'waiting_for_restart_clearance') return done('checking', 'Restarting the home', 'Fleet Manager is restarting this home so your updates can continue. The rest start by themselves afterwards.');
+      if (reason === 'waiting_for_host_reboot_approval') { out.needsYou = true; return done('needs_you', 'Needs you', 'The home computer must be rebooted to continue. Turn on automatic reboot for this home (Edit instance), or reboot it yourself.'); }
+      if (['restart_did_not_clear_hold', 'restart_outcome_unknown'].includes(reason)) { out.needsYou = true; return done('needs_you', 'Needs you', 'A restart was sent but Home Assistant did not finish clearing it. Check the home, then retry. Fleet Manager will not restart it again by itself.'); }
+      return done('waiting', 'Waiting its turn', 'Updates on one home run one at a time. This one starts when the previous one finishes.');
+    }
+    if (st === 'blocked') {
+      if (reason.startsWith('previous_outcome_unverified:')) { out.needsYou = true; out.holdOperation = Number(reason.split(':')[1]) || null; return done('needs_you', 'Held back', 'An earlier update on this home could not be confirmed, so this one was not started. Resolve that one first.'); }
+      const why = { not_pending: 'Already up to date or skipped, so nothing was done.', target_version_changed: 'A newer version appeared after you selected it. Nothing was installed; select it again.', queue_authorization_expired: 'Your sign-in expired before this ran. Nothing was installed.', resource_no_longer_authorized_or_available: 'This home or update is no longer available to you. Nothing was installed.' }[reason];
+      return done('blocked', 'Not started', why || ('Not started: ' + reason.replaceAll('_', ' ') + '.'));
+    }
+    const failWhy = { update_not_found: 'This update no longer exists in Fleet Manager, so nothing was installed.', worker_interrupted_before_confirmation: 'Fleet Manager restarted while this was running, so it could not confirm the result. Check Home Assistant.' }[reason];
+    return done('failed', 'Failed', failWhy || (reason ? 'The update did not complete: ' + reason.replaceAll('_', ' ') + '.' : 'The update did not complete. Check the operation for details.'));
+  }
+
+  function bulkProgress(job, operations) {
+    const rows = (job && job.results) || [];
+    const views = rows.map(r => bulkRowView(r, [], [], (job && job.action) || 'update', operations));
+    const n = stage => views.filter(v => v.stage === stage).length;
+    const total = views.length, installing = n('installing'), checking = n('checking'), waiting = n('waiting');
+    const needsYou = n('needs_you'), failed = n('failed'), done = n('done') + n('skipped') + n('resolved');
+    const open = installing + checking + waiting, finished = total - open;
+    const verb = ((job && job.action) === 'skip') ? 'skipped' : 'updated';
+    let headline;
+    if (!total) headline = 'Waiting for the first update to start…';
+    else if (open) {
+      const bits = [];
+      if (installing) bits.push(installing + ' installing now');
+      if (checking) bits.push(checking + ' being checked');
+      if (waiting) bits.push(waiting + ' waiting their turn');
+      if (needsYou) bits.push(needsYou + ' need you');
+      headline = finished + ' of ' + total + ' finished · ' + bits.join(' · ');
+    } else {
+      const bits = [done + ' ' + verb];
+      if (needsYou) bits.push(needsYou + ' need' + (needsYou === 1 ? 's' : '') + ' you');
+      if (failed) bits.push(failed + ' failed');
+      const notStarted = n('blocked'); if (notStarted) bits.push(notStarted + ' not started');
+      headline = 'Finished: ' + bits.join(' · ');
+    }
+    return { total, finished, installing, checking, waiting, needsYou, failed, done, active: open > 0, percent: total ? Math.round(finished * 100 / total) : 0, headline };
   }
 
   function createFleetRefreshController(options) {
@@ -195,5 +258,5 @@
     function markStale() { if (state.lastSuccessfulRefreshAt !== null && now() - state.lastSuccessfulRefreshAt >= intervalMs * 2) { state.status = 'stale'; emit(); } }
     return { refresh, manualRefresh, observeRefresh, restore: refresh, startPolling, stopPolling, markStale, getState, deriveUpdateView };
   }
-  return { REFRESH_INTERVAL_MS, createFleetRefreshController, deriveUpdateView, operationRecoveryHtml, parseTime, snapshotHealth, validateSnapshotMeta, describeBulk, bulkItemView };
+  return { REFRESH_INTERVAL_MS, createFleetRefreshController, deriveUpdateView, operationRecoveryHtml, parseTime, snapshotHealth, validateSnapshotMeta, describeBulk, bulkItemView, bulkRowView, bulkProgress };
 });

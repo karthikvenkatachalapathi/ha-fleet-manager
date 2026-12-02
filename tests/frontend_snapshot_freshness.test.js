@@ -49,5 +49,5 @@ test('stale historical installing flag is never animated as live installation',(
  ctx.data.instances[0].last_update_scan=new Date().toISOString();u.last_discovered=new Date().toISOString();assert.match(ctx.progressWidget(u),/indeterminate/);
 });
 test('batch does not masquerade as one active HA operation',()=>{
- assert.match(source('renderOperationDock'),/let count=ops.length/);assert.match(source('renderOperationDock'),/Batch waiting for restart/);assert.doesNotMatch(source('renderOperationDock'),/ops.length\+\(/);
+ assert.match(source('renderOperationDock'),/let count=ops.length/);assert.match(source('renderOperationDock'),/Updating now/);assert.match(source('renderOperationDock'),/bp\.headline/);assert.doesNotMatch(source('renderOperationDock'),/ops.length\+\(/);
 });

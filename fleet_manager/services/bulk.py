@@ -84,6 +84,7 @@ def enqueue(db, *, update_ids, action, submitter):
     if action == 'update':
         # Stable sort: ordinary updates first in the order selected, then Supervisor, Core, OS. Unknown ids stay in place.
         ids.sort(key=lambda uid: dispatch_rank(found[uid].category) if uid in found else 0)
+    homes = {i.id: i.friendly_name for i in db.query(Instance).filter(Instance.id.in_({u.instance_id for u in found.values()} or {0})).all()}
     batch_id = secrets.token_urlsafe(18)
     job = JobRun(kind='bulk_update', status='queued', started_at=now())
     db.add(job)
@@ -98,7 +99,8 @@ def enqueue(db, *, update_ids, action, submitter):
         summary['results'].append({'update': uid, 'instance': u.instance_id if u else None,
                                    'operation': None, 'status': 'queued' if u else 'failed',
                                    'reason': None if u else 'update_not_found',
-                                   'target_version': u.available_version if u else None})
+                                   'target_version': u.available_version if u else None,
+                                   'component': u.component if u else None, 'home': homes.get(u.instance_id) if u else None})
     summarize(summary)
     job.status = summary['status']
     if summary['pending']:

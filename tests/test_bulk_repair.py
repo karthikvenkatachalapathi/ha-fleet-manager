@@ -331,3 +331,15 @@ def test_http_202_acknowledgement_live_progress_and_read_ui_stay_responsive(lab)
     finally:
         appmod.app.dependency_overrides.clear(); appmod.app.dependency_overrides.update(old)
 
+
+
+def test_enqueue_stores_the_update_and_home_names_with_each_item_so_history_stays_readable(lab):
+    from fleet_manager.models import Instance, UpdateRecord
+    ids = lab.seed((1,))
+    result = lab.queue([ids[0], 999999])
+    with lab.factory() as db:
+        upd = db.get(UpdateRecord, ids[0]); inst = db.get(Instance, upd.instance_id)
+        row = next(r for r in result['results'] if r['update'] == ids[0])
+        assert row['component'] == upd.component and row['home'] == inst.friendly_name and row['home']
+        gone = next(r for r in result['results'] if r['update'] == 999999)
+        assert gone['component'] is None and gone['home'] is None
