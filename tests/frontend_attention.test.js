@@ -91,11 +91,17 @@ test('loadAttention stores items and refreshes the banner and nav badges', async
   assert.equal(seen.nav, 1);
 });
 
-test('nav badges count only high-severity attention for pages that have no badge of their own', () => {
-  const f = new Function('data', 'visibleUpdates', 'updateIsPending', fn('navBadge') + '; return navBadge;');
-  const badge = f({ repairs: [], attention: [item({ page: 'Recent activity', severity: 'high', count: 2 }), item({ id: 'q', page: 'Recent activity', severity: 'low' })] }, () => [], () => false);
-  assert.match(badge('Recent activity'), />2</);
+test('only the Needs you page and Updates carry a nav badge; History and Settings never do', () => {
+  const f = new Function('data', 'visibleUpdates', 'updateIsPending', 'needsYouCount', fn('navBadge') + '; return navBadge;');
+  const badge = f({ repairs: [], attention: [item({ page: 'Recent activity', severity: 'high', count: 2 })] }, () => [], () => false, () => 4);
+  assert.match(badge('Repairs'), />4</);
+  assert.equal(badge('Recent activity'), '');
   assert.equal(badge('Settings'), '');
+});
+
+test('the attention banner is hidden on the Needs you page (it would repeat the page) and held-action links go there', () => {
+  assert.match(html, /function drawAttention\(\)\{let el=\$\('attention'\);if\(el\)el\.innerHTML=activePage==='Repairs'\?'':attentionBanner\(\)\}/);
+  assert.match(html, /route\(p==='Recent activity'\?'Repairs':p\)/);
 });
 
 test('the service worker cache version moves so phones pick up the new UI', () => {

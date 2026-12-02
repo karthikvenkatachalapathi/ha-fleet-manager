@@ -2,84 +2,126 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const F = require('../fleet_manager/static/fleet-refresh.js');
 const html = fs.readFileSync(path.join(__dirname, '..', 'fleet_manager/static/index.html'), 'utf8');
 const line = (re) => { const m = html.match(re); assert.ok(m, 'not found: ' + re); return m[0]; };
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const HOLD = ['outcome_unknown', 'action_required', 'manual_intervention_required'];
-const op = (id, status, extra = {}) => ({ id, kind: 'update_install', status, state: 'Installed — restart required', instance_id: 3, started_at: 't', ...extra });
-const instances = [{ id: 3, name: 'Fisk' }];
+const NOW = Date.now();
+const iso = (hoursAgo) => new Date(NOW - hoursAgo * 3600e3).toISOString();
+const op = (id, status, extra = {}) => ({ id, kind: 'update_install', status, state: 'Installed — restart required', instance_id: 3, started_at: iso(1), ...extra });
+const instances = [{ id: 3, name: 'Fisk', friendly_name: 'Fisk' }];
+const att = (kind, extra = {}) => ({ id: kind + ':3', kind, severity: 'high', title: kind + ' title', detail: kind + ' detail', page: 'Settings', count: 1, instance_id: 3, ...extra });
 
-function ui(user, ops, tab) {
-  const src = ['const ACTIVITY_TABS=', 'function openHolds\\(\\)', 'function holdCard\\(o\\)', 'function bulkClearBar\\(\\)', 'function activityHelp\\(\\)', 'function activityBody\\(t\\)',
-    'function activityTabsBar\\(\\)', 'function historyPage\\(\\)', 'function canClearHold\\(\\)'].map((p) => line(new RegExp(p + '.*\\n'))).join('\n');
-  const data = { user, operations: ops, instances, audit: [], notifications: [], backups: [] };
+function ui(user, ops, tab, extra = {}) {
+  const names = ['const ACTIVITY_TABS=', 'function needsYouItems\\(\\)', 'function needsYouCount\\(\\)', 'function needSection\\(', 'function failedCard\\(', 'function homeIssueCard\\(', 'function reviewCard\\(', 'function needsYou\\(\\)',
+    'function openHolds\\(\\)', 'function holdCard\\(o\\)', 'function bulkClearBar\\(\\)', 'function activityBody\\(t\\)', 'function activityTabsBar\\(\\)', 'function historyPage\\(\\)', 'function canClearHold\\(\\)'];
+  const src = names.map((p) => line(new RegExp(p + '.*\\n'))).join('\n');
+  const data = { user, operations: ops, instances, audit: [], notifications: [], backups: [], attention: extra.attention || [], repairs: extra.repairs || [] };
   const content = { innerHTML: '' };
-  const factory = new Function('data', 'esc', 'plainAction', 'shortDetails', 'HOLD_STATUSES', 'FleetRefresh', 'activityFeed', 'operationTable', 'notificationTable',
-    'auditTable', 'backupTable', 'content', 'activityTab', src + '; return {historyPage, activityBody, openHolds, ACTIVITY_TABS, activityTabsBar};');
-  const api = factory(data, esc, (a) => esc(String(a).replaceAll('_', ' ')), () => '', HOLD,
-    { operationRecoveryHtml: (rows) => rows.map((r) => `<div class="operationRecovery">${r.id}</div>`).join('') },
-    () => '<div class="activityFeed">FEED</div>', () => '<table>OPS</table>', () => '<table>NOTES</table>', () => '<table>AUDIT</table>', () => '<table>BACKUPS</table>',
-    content, tab);
-  return { api, content };
+  const state = { refreshed: 0 };
+  const factory = new Function('data', 'esc', 'plainAction', 'shortDetails', 'HOLD_STATUSES', 'FleetRefresh', 'activityFeed', 'operationTable', 'notificationTable', 'auditTable', 'backupTable', 'bulkHistoryHtml',
+    'content', 'activityTab', 'repairsLoaded', 'repairsError', 'repairsLoading', 'refreshRepairs', 'renderRepairRows', 'fmtTime', '$',
+    src + '; return {needsYou, needsYouCount, needsYouItems, historyPage, activityBody, openHolds, ACTIVITY_TABS, ACTIVITY_HELP, activityTabsBar};');
+  const api = factory(data, esc, (a) => esc(String(a).replaceAll('_', ' ')), () => '', HOLD, F,
+    () => '<div class="activityFeed">FEED</div>', () => '<table>OPS</table>', () => '<table>NOTES</table>', () => '<table>AUDIT</table>', () => '<table>BACKUPS</table>', () => '<div>BULK</div>',
+    content, tab, extra.repairsLoaded !== false, extra.repairsError || null, false, () => { state.refreshed += 1; }, () => {}, (t) => String(t), () => null);
+  return { api, content, state };
 }
+const admin = { role: 'admin', is_admin: true };
 
-test('tabs are exactly the agreed set, Needs attention first', () => {
-  const { api } = ui({ role: 'admin', is_admin: true }, [], 'Needs attention');
-  assert.deepEqual(api.ACTIVITY_TABS, ['Needs attention', 'Bulk updates', 'Activity', 'Operations', 'Backups', 'Notifications', 'Audit log']);
+test('History tabs are exactly the agreed set and Needs you is not one of them', () => {
+  const { api } = ui(admin, [], 'Bulk updates');
+  assert.deepEqual(api.ACTIVITY_TABS, ['Bulk updates', 'Activity', 'Work log', 'Backups', 'Notifications', 'Audit log']);
+  for (const t of api.ACTIVITY_TABS) assert.ok(api.ACTIVITY_HELP[t] && api.ACTIVITY_HELP[t].length > 20, 'every tab explains itself: ' + t);
 });
 
-test('Needs attention shows a card per hold with a Clear hold button for admins, in plain words', () => {
-  const { api, content } = ui({ role: 'admin', is_admin: true }, [op(7, 'action_required'), op(8, 'succeeded')], 'Needs attention');
-  api.historyPage();
+test('Needs you shows a card per hold with a record-what-you-found button for admins, in plain words', () => {
+  const { api, content } = ui(admin, [op(7, 'action_required'), op(8, 'succeeded')], 'Bulk updates');
+  api.needsYou();
+  assert.match(content.innerHTML, /Waiting on you/);
   assert.match(content.innerHTML, /class="holdCard[ "]/);
   assert.match(content.innerHTML, /clearHold\(7\)/);
   assert.doesNotMatch(content.innerHTML, /clearHold\(8\)/);
   assert.match(content.innerHTML, /Fisk/);
   assert.match(content.innerHTML, /check whether this action actually happened/i);
-  assert.match(content.innerHTML, /When does an administrator need to act/i);
+  assert.match(content.innerHTML, /I checked: record what I found/);
+  assert.match(content.innerHTML, /never changes Home Assistant/i);
+  assert.match(content.innerHTML, /1 thing needs you/);
 });
 
 test('non-admins see the card but no button, and are told to ask an administrator', () => {
   for (const user of [{ role: 'maintainer' }, { role: 'read_only' }, null]) {
-    const { api, content } = ui(user, [op(7, 'outcome_unknown')], 'Needs attention');
-    api.historyPage();
+    const { api, content } = ui(user, [op(7, 'outcome_unknown')], 'Bulk updates');
+    api.needsYou();
     assert.match(content.innerHTML, /class="holdCard[ "]/);
     assert.doesNotMatch(content.innerHTML, /clearHold\(7\)/);
     assert.match(content.innerHTML, /Ask an administrator/);
   }
 });
 
-test('empty state says nothing is on hold', () => {
-  const { api, content } = ui({ role: 'admin', is_admin: true }, [op(8, 'succeeded')], 'Needs attention');
-  api.historyPage();
-  assert.match(content.innerHTML, /Nothing is on hold/);
+test('when nothing needs a person the page says so plainly', () => {
+  const { api, content } = ui(admin, [op(8, 'succeeded')], 'Bulk updates');
+  api.needsYou();
+  assert.match(content.innerHTML, /Nothing needs you right now/);
+  assert.match(content.innerHTML, /All clear/);
+  assert.doesNotMatch(content.innerHTML, /class="holdCard/);
+  assert.equal(api.needsYouCount(), 0);
 });
 
-test('each tab renders only its own content (no long scroll)', () => {
-  const want = { 'Activity': 'FEED', 'Operations': 'OPS', 'Backups': 'BACKUPS', 'Notifications': 'NOTES', 'Audit log': 'AUDIT' };
+test('sections come in the order to deal with them and each says why it is there', () => {
+  const ops = [op(7, 'outcome_unknown'), op(9, 'failed', { kind: 'backup_create', error_message: 'disk full' })];
+  const { api, content } = ui(admin, ops, 'Bulk updates', { attention: [att('offline', { title: 'Fisk is unreachable' }), att('updates_review', { title: '2 updates need your review on Fisk' }), att('updates_available', { title: 'ignored' })], repairs: [{ instance_id: 3, instance: 'Fisk', title: 'Hue problem', details: 'x', severity: 'warning', domain: 'hue' }] });
+  api.needsYou();
+  const h = content.innerHTML;
+  const order = ['Waiting on you', 'Failed in the last 3 days', 'Homes with a problem', 'Updates that need a decision', 'Problems reported by Home Assistant'].map((t) => h.indexOf(t));
+  assert.ok(order.every((i) => i >= 0), 'all five sections present: ' + order);
+  assert.deepEqual([...order].sort((a, b) => a - b), order, 'sections are in priority order');
+  assert.doesNotMatch(h, /ignored/, 'routine "updates available" is not something that needs you');
+  assert.match(h, /disk full/); assert.match(h, /retryOperation\(9\)/);
+  assert.equal(api.needsYouCount(), 5);
+});
+
+test('failed items drop off when already handled: older than 3 days, resolved by a person, or since succeeded', () => {
+  const ops = [
+    op(1, 'failed', { started_at: iso(100), state: 'Failed' }),
+    op(2, 'failed', { state: 'Resolved by operator (verified_failed)' }),
+    op(3, 'failed', { kind: 'backup_create', started_at: iso(5), state: 'Failed' }), op(4, 'succeeded', { kind: 'backup_create', started_at: iso(2) }),
+    op(5, 'failed', { kind: 'update_install', instance_id: 3, started_at: iso(3), state: 'Failed' })];
+  const { api } = ui(admin, ops, 'Bulk updates');
+  assert.deepEqual(api.needsYouItems().failed.map((o) => o.id), [5]);
+});
+
+test('a Home Assistant problems load failure is said out loud and never shown as all clear', () => {
+  const { api, content } = ui(admin, [], 'Bulk updates', { repairsLoaded: false, repairsError: 'HTTP 500' });
+  api.needsYou();
+  assert.match(content.innerHTML, /could not be loaded/); assert.match(content.innerHTML, /HTTP 500/);
+  assert.doesNotMatch(content.innerHTML, /Nothing needs you right now/);
+});
+
+test('each History tab renders only its own content and never the hold cards', () => {
+  const want = { 'Bulk updates': 'BULK', 'Activity': 'FEED', 'Work log': 'OPS', 'Backups': 'BACKUPS', 'Notifications': 'NOTES', 'Audit log': 'AUDIT' };
   for (const [tab, marker] of Object.entries(want)) {
-    const { api, content } = ui({ role: 'admin', is_admin: true }, [op(7, 'action_required')], tab);
+    const { api, content } = ui(admin, [op(7, 'action_required')], tab);
     api.historyPage();
     assert.match(content.innerHTML, new RegExp(marker), tab);
     for (const other of Object.values(want).filter((m) => m !== marker)) assert.doesNotMatch(content.innerHTML, new RegExp(other), tab + ' leaked ' + other);
     assert.doesNotMatch(content.innerHTML, /class="holdCard[ "]/, tab);
+    assert.match(content.innerHTML, new RegExp(esc(api.ACTIVITY_HELP[tab]).slice(0, 25)), tab + ' shows its one-line explanation');
   }
 });
 
-test('tab bar badges the open hold count and marks the active tab', () => {
-  const { api } = ui({ role: 'admin', is_admin: true }, [op(7, 'action_required'), op(9, 'manual_intervention_required')], 'Operations');
-  const bar = api.activityTabsBar();
-  assert.match(bar, /Needs attention <b class="navBadge">2<\/b>/);
-  assert.match(bar, /settingsTab active"[^>]*>Operations/);
+test('the tab bar marks the active tab', () => {
+  const { api } = ui(admin, [op(7, 'action_required')], 'Work log');
+  assert.match(api.activityTabsBar(), /settingsTab active"[^>]*>Work log/);
 });
 
-test('the sidebar says Activity but the internal page id and old deep link stay', () => {
+test('the menu says Needs you and History while the old page ids and deep links keep working', () => {
   assert.match(html, /const basePages=\['Updates','Repairs','Recent activity','Settings'\];/);
-  assert.match(html, /function pageLabel\(p\)\{return p==='Recent activity'\?'Activity':p\}/);
+  assert.match(html, /function pageLabel\(p\)\{return p==='Recent activity'\?'History':p==='Repairs'\?'Needs you':p\}/);
   assert.match(html, /navLabel">\$\{pageLabel\(p\)\}/);
   assert.match(html, /function pageTitle\(p\)\{return p==='Updates'\?'Fleet health':pageLabel\(p\)\}/);
-});
-
-test('opening the page with holds lands on Needs attention', () => {
-  assert.match(html, /p==='Recent activity'&&openHolds\(\)\.length\)activityTab='Needs attention'/);
+  assert.match(html, /p==='Repairs'\?needsYouCount\(\)/, 'the menu badge counts everything waiting on a person');
+  assert.match(html, /else if\(p==='Repairs'\)\{needsYou\(\)/, 'the Repairs page id now draws the Needs you page');
+  assert.match(html, /metric\('Needs you',needsYouCount\(\),"route\('Repairs'\)"\)/);
 });
