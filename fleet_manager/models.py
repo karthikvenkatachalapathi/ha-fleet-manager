@@ -49,9 +49,14 @@ class Instance(Base):
     pending_approvals: Mapped[int] = mapped_column(Integer, default=0)
     last_successful_backup: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     backup_compliance_state: Mapped[str] = mapped_column(String(40), default='unknown')
+    # Whether Home Assistant advertises a backup service: 'available', 'not_configured' or 'unknown' (not checked yet).
+    backup_availability: Mapped[str] = mapped_column(String(40), default='unknown', server_default='unknown')
     maintenance_window: Mapped[str | None] = mapped_column(String(200), nullable=True)
     update_policy: Mapped[str] = mapped_column(String(80), default='Manual')
     maintenance_hold: Mapped[bool] = mapped_column(Boolean, default=False)
+    # Opt-in: Fleet Manager may reboot the HOST on its own when queued updates are waiting behind a reboot-required hold.
+    # Home Assistant Core restarts need no opt-in. Off by default because a host reboot takes the whole home down.
+    auto_host_reboot: Mapped[bool] = mapped_column(Boolean, default=False, server_default='0')
     # Max seconds one discovery pass may spend on this home. NULL = use the fleet default (120).
     sync_budget_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
     credential_created_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

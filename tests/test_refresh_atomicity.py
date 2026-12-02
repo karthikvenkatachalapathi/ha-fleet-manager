@@ -28,8 +28,9 @@ def fleet(tmp_path,monkeypatch):
     def initialize(self,instance,token):self.instance=instance;self.token=token
     def get(self,path):
         calls.append(path)
-        assert path in {'/api/states','/api/config'}
+        assert path in {'/api/states','/api/config','/api/services'}
         if hook[0]:hook[0](path)
+        if path=='/api/services':return [{'domain':'backup','services':{'create':{}}}]
         return {'version':'synthetic','location_name':'Synthetic'} if path=='/api/config' else states
     def forbidden(*a,**k):raise AssertionError('HA mutation forbidden')
     monkeypatch.setattr(H.HomeAssistantAdapter,'__init__',initialize);monkeypatch.setattr(H.HomeAssistantAdapter,'get',get)
@@ -123,7 +124,8 @@ def test_explicit_refresh_releases_writer_during_each_ha_get(fleet):
     hook[0]=writer_probe
     with S() as d:summary=A.run_update_discovery(d,actor='fixture');d.commit()
     assert summary['sync_ok']==1 and summary['sync_failed']==0
-    assert len(probes)==3 and calls==['/api/config','/api/states','/api/states']
+    # Every Home Assistant GET (health check, backup-capability lookup, update discovery) must run with the writer released.
+    assert calls==['/api/config','/api/states','/api/services','/api/states'] and len(probes)==len(calls)
     with S() as d:
         assert d.query(JobRun).one().status=='succeeded'
         assert d.get(UpdateRecord,uid).installed_version=='2'

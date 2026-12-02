@@ -287,12 +287,16 @@ def test_human_permission_revoked_during_preflight_prevents_post(lab, monkeypatc
 
 
 def test_restart_required_holds_same_home_queue_until_verified_clear(lab, monkeypatch):
+    # Host-reboot holds stay manual unless the home opted in (auto_host_reboot). Core restarts are automatic: see test_auto_restart.py.
     ids = lab.seed((2,)); result = lab.queue(ids)
-    repairs = [{'domain': 'homeassistant', 'issue_id': 'restart_required'}]
+    repairs = [{'domain': 'hassio', 'issue_id': 'issue_system_reboot_required'}]
     monkeypatch.setattr(lab.Adapter, 'list_repairs', lambda self: list(repairs))
     bulk.run_cycle(lab.factory); lab.finish(); bulk.run_cycle(lab.factory)
     assert len(lab.posts) == 1
     assert lab.summary(result['job_id'])['action_required'] == 1
+    for _ in range(3):
+        bulk.run_cycle(lab.factory)
+    assert len(lab.posts) == 1                      # still held: nothing was rebooted and nothing else was sent
     repairs.clear(); lab.finish(); bulk.run_cycle(lab.factory)
     assert len(lab.posts) == 2
 

@@ -306,12 +306,23 @@ class HomeAssistantAdapter:
             updates.append({'entity_id':eid,'state':state,'component':title,'installed_version':installed,'available_version':available,'release_url':attrs.get('release_url'),'in_progress':attrs.get('in_progress'),'skipped_version':attrs.get('skipped_version'),'supported_features':attrs.get('supported_features'),'raw':st})
         return updates
 
+def _record_backup_availability(inst: Instance, token: str) -> None:
+    """Read-only: ask Home Assistant which services it advertises. Never creates a backup. A failed lookup keeps the
+    previous answer, so a slow home cannot flip a known state and cannot fail the health check."""
+    try:
+        services = HomeAssistantAdapter(inst, token).available_backup_services()
+    except Exception:
+        return
+    inst.backup_availability = 'available' if services else 'not_configured'
+
+
 def persist_instance_health(db: Session, inst: Instance, token: str):
     try:
         meta=HomeAssistantAdapter(inst, token).test_connection()
         cfg=meta['config']
         inst.connectivity_state='online'; inst.health_state='healthy'; inst.ha_core_version=cfg.get('version'); inst.location=inst.location or cfg.get('location_name')
         inst.last_successful_connection=now(); inst.last_successful_auth=now()
+        _record_backup_availability(inst, token)
         return meta
     except PermissionError:
         inst.connectivity_state='auth_failed'; inst.health_state='critical'; inst.last_auth_failure=now(); inst.last_failed_connection=now(); raise

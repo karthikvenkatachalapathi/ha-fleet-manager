@@ -69,9 +69,21 @@ def _save(db, job, summary, *, release=False):
         summary.pop('_lease', None)
 
 
+# Platform updates restart the thing that carries every other update, so within one home they run last, in this order:
+# Supervisor (manages Core and add-ons), then Core, then the host OS. Everything else is rank 0.
+_PLATFORM_RANK = {'Supervisor': 1, 'Core': 2, 'OS': 3}
+
+
+def dispatch_rank(category):
+    return _PLATFORM_RANK.get(category, 0)
+
+
 def enqueue(db, *, update_ids, action, submitter):
     ids = list(dict.fromkeys(update_ids))
     found = {u.id: u for u in db.query(UpdateRecord).filter(UpdateRecord.id.in_(ids)).all()}
+    if action == 'update':
+        # Stable sort: ordinary updates first in the order selected, then Supervisor, Core, OS. Unknown ids stay in place.
+        ids.sort(key=lambda uid: dispatch_rank(found[uid].category) if uid in found else 0)
     batch_id = secrets.token_urlsafe(18)
     job = JobRun(kind='bulk_update', status='queued', started_at=now())
     db.add(job)
@@ -223,7 +235,25 @@ def run_cycle(session_factory, *, install=None, skip=None, review=None):
                         continue
                     restart = next((op for op in db.query(Operation).filter(Operation.instance_id == iid, Operation.status == 'action_required').all() if current_terminal_hold(op)), None)
                     if restart:
-                        item.update(status='waiting_verification', reason=f'waiting_for_restart:{restart.id}')
+                        # Queued work is waiting behind a restart-required hold: clear the hold ourselves (Core restart
+                        # automatically, host reboot only on opted-in homes), exactly once, then the queue resumes.
+                        from .automation import auto_clear_restart_hold
+                        try:
+                            with authorized_dispatch(db, summary, iid) as actor:
+                                summary['_lease']['until'] = (now() + timedelta(seconds=LEASE_SECONDS)).isoformat()
+                                _save(db, job, summary)
+                                status, reason, sent = auto_clear_restart_hold(
+                                    db, db.get(Instance, iid), restart, actor_email=getattr(getattr(actor, 'user', None), 'email', None))
+                        except LostLease:
+                            raise
+                        except Exception as exc:
+                            db.rollback()
+                            denied = isinstance(exc, PermissionError) or getattr(exc, 'status_code', None) in {401, 403, 404}
+                            status, reason, sent = ('blocked', 'authorization_changed_before_dispatch', False) if denied else ('waiting_verification', f'waiting_for_restart:{restart.id}', False)
+                        item.update(status=status, reason=reason)
+                        if sent:
+                            dispatched_homes.add(iid)
+                        _save(db, job, summary)
                         continue
                     # Preserve legacy eligibility: historical unknown rows predate
                     # durable dispatch and must not freeze unrelated future targets.
