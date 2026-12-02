@@ -1459,6 +1459,44 @@ class OperationResolveIn(BaseModel):
 
 HOLD_RESOLUTIONS = {'verified_succeeded': 'succeeded', 'verified_failed': 'failed', 'dismissed': 'failed'}
 
+class OperationBulkResolveIn(BaseModel):
+    operation_ids: list[int] = Field(min_length=1, max_length=500)
+    resolution: str
+    note: str = Field(min_length=1, max_length=500)
+
+
+@app.post('/api/operations/resolve-bulk')
+def resolve_operation_holds_bulk(data: OperationBulkResolveIn, s=Depends(csrf), db: Session = Depends(get_db)):
+    """Admin dismisses many unresolved holds at once. Only 'dismissed' is allowed: a bulk action cannot truthfully claim
+    anyone verified each home. Never contacts Home Assistant. One audit row per operation. Ids that are not unresolved
+    (or do not exist) are skipped and reported, never errors."""
+    require_permission(s, 'manage_application_settings')
+    if data.resolution != 'dismissed':
+        raise HTTPException(422, "Bulk clear only supports 'dismissed'; verify individual holds one at a time")
+    note = data.note.strip()
+    if not note:
+        raise HTTPException(422, 'A note is required')
+    cleared, skipped = 0, []
+    for oid in dict.fromkeys(data.operation_ids):
+        op = db.get(Operation, oid)
+        if not op:
+            skipped.append({'operation_id': oid, 'reason': 'not found'}); continue
+        if op.status not in UNRESOLVED_HOLD_STATUSES:
+            skipped.append({'operation_id': oid, 'reason': f'already {op.status}'}); continue
+        before = op.status
+        op.status = HOLD_RESOLUTIONS['dismissed']
+        op.state = 'Resolved by operator (dismissed)'
+        op.ended_at = now()
+        op.error_code = 'operator_resolved'
+        op.error_message = safe_exception_message(Exception(note[:300]))
+        audit(db, action='operation_hold_resolved', resource_type='operation', actor_user_id=s.user_id, resource_id=str(op.id),
+              instance_id=op.instance_id, request_id=op.request_id, before={'status': before}, after={'status': op.status},
+              metadata={'resolution': 'dismissed', 'note': note[:500], 'kind': op.kind, 'bulk': True})
+        cleared += 1
+    db.commit()
+    return {'ok': True, 'cleared': cleared, 'skipped': skipped}
+
+
 @app.post('/api/operations/{operation_id}/resolve')
 def resolve_operation_hold(operation_id:int, data: OperationResolveIn, s=Depends(csrf), db: Session = Depends(get_db)):
     """Operator closes an unresolved (ambiguous) operation after checking Home Assistant themselves.

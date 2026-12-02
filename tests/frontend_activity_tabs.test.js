@@ -10,7 +10,7 @@ const op = (id, status, extra = {}) => ({ id, kind: 'update_install', status, st
 const instances = [{ id: 3, name: 'Fisk' }];
 
 function ui(user, ops, tab) {
-  const src = ['const ACTIVITY_TABS=', 'function openHolds\\(\\)', 'function holdCard\\(o\\)', 'function activityHelp\\(\\)', 'function activityBody\\(t\\)',
+  const src = ['const ACTIVITY_TABS=', 'function openHolds\\(\\)', 'function holdCard\\(o\\)', 'function bulkClearBar\\(\\)', 'function activityHelp\\(\\)', 'function activityBody\\(t\\)',
     'function activityTabsBar\\(\\)', 'function historyPage\\(\\)', 'function canClearHold\\(\\)'].map((p) => line(new RegExp(p + '.*\\n'))).join('\n');
   const data = { user, operations: ops, instances, audit: [], notifications: [], backups: [] };
   const content = { innerHTML: '' };

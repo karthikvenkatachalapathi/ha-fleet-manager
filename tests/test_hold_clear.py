@@ -84,3 +84,55 @@ def test_only_held_operations_can_be_cleared(status):
     db, _, op_id, sess = _setup(f'st-{status}', status=status)
     assert _post(sess, op_id, {'resolution': 'verified_failed', 'note': 'x'}).status_code == 409
     db.expire_all(); assert db.get(Operation, op_id).status == status; db.close()
+
+
+# ---- bulk clear (dismissed only) ----
+def _bulk(sess, body):
+    from fleet_manager.app import app
+    return TestClient(app).post('/api/operations/resolve-bulk', json=body,
+                                cookies={'hafm_session': sess.id}, headers={'x-csrf-token': sess.csrf_token})
+
+
+def test_bulk_clear_dismisses_the_listed_holds_with_one_audit_row_each_and_never_contacts_ha(monkeypatch):
+    db, _, op1, sess = _setup('b1')
+    _, _, op2, _ = _setup('b2', status='action_required')
+    monkeypatch.setattr('fleet_manager.app.HomeAssistantAdapter', lambda *a, **k: (_ for _ in ()).throw(AssertionError('HA contacted')))
+    r = _bulk(sess, {'operation_ids': [op1, op2], 'resolution': 'dismissed', 'note': 'Bulk-cleared by admin; not checked against Home Assistant'})
+    assert r.status_code == 200, r.text
+    assert r.json()['cleared'] == 2 and r.json()['skipped'] == []
+    db.expire_all()
+    for oid in (op1, op2):
+        assert db.get(Operation, oid).status == 'failed'
+    rows = [e for e in db.query(AuditEvent).filter(AuditEvent.action == 'operation_hold_resolved', AuditEvent.resource_id.in_([str(op1), str(op2)])).all() if 'bulk' in (e.metadata_json or '')]
+    assert {e.resource_id for e in rows} == {str(op1), str(op2)} and len(rows) == 2
+
+
+def test_bulk_clear_refuses_any_resolution_but_dismissed(monkeypatch):
+    db, _, op, sess = _setup('b3')
+    for res in ('verified_succeeded', 'verified_failed', 'bogus'):
+        assert _bulk(sess, {'operation_ids': [op], 'resolution': res, 'note': 'x'}).status_code in (400, 422)
+    db.expire_all(); assert db.get(Operation, op).status == 'outcome_unknown'
+
+
+def test_bulk_clear_needs_admin_a_note_and_a_list(monkeypatch):
+    db, _, op, sess = _setup('b4')
+    _, _, op_m, msess = _setup('b5', role='maintainer')
+    assert _bulk(msess, {'operation_ids': [op_m], 'resolution': 'dismissed', 'note': 'n'}).status_code == 403
+    assert _bulk(sess, {'operation_ids': [op], 'resolution': 'dismissed', 'note': '   '}).status_code in (400, 422)
+    assert _bulk(sess, {'operation_ids': [], 'resolution': 'dismissed', 'note': 'n'}).status_code in (400, 422)
+    db.expire_all(); assert db.get(Operation, op).status == 'outcome_unknown'
+
+
+def test_bulk_clear_skips_ids_that_are_not_unresolved_or_do_not_exist_and_reports_them():
+    db, _, held, sess = _setup('b6')
+    _, _, done, _ = _setup('b7', status='succeeded')
+    r = _bulk(sess, {'operation_ids': [held, done, 999999], 'resolution': 'dismissed', 'note': 'n'})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body['cleared'] == 1 and {s['operation_id'] for s in body['skipped']} == {done, 999999}
+    db.expire_all(); assert db.get(Operation, done).status == 'succeeded'
+
+
+def test_bulk_clear_caps_the_list_size():
+    db, _, op, sess = _setup('b8')
+    assert _bulk(sess, {'operation_ids': list(range(1, 502)), 'resolution': 'dismissed', 'note': 'n'}).status_code in (400, 422)

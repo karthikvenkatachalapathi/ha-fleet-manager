@@ -67,3 +67,38 @@ test('the form explains that nothing is sent to Home Assistant', () => {
   assert.match(src, /does not (contact|send)/i);
   assert.match(src, /verified_succeeded/); assert.match(src, /verified_failed/); assert.match(src, /dismissed/);
 });
+
+test('Needs attention shows a Clear all holds button only to admins and only when there are holds', () => {
+  const src = line(/function bulkClearBar\(\)\{.*\n/);
+  const mk = (user, n) => new Function('data', 'canClearHold', 'openHolds', src + '; return bulkClearBar();')(
+    { user }, () => user?.role === 'admin' || user?.is_admin === true, () => Array.from({ length: n }, (_, i) => ({ id: i + 1 })));
+  assert.match(mk({ role: 'admin', is_admin: true }, 3), /bulkClearForm\(\)/);
+  assert.match(mk({ role: 'admin', is_admin: true }, 3), /3/);
+  assert.equal(mk({ role: 'admin', is_admin: true }, 0), '');
+  assert.equal(mk({ role: 'maintainer' }, 3), '');
+});
+
+test('bulk form is honest: dismiss only, says nothing was checked, and requires a note', () => {
+  const src = line(/function bulkClearForm\(\)\{.*\n/);
+  const drawer = { classList: { add() {} }, innerHTML: '' };
+  new Function('drawer', 'openHolds', src + '; bulkClearForm();')(drawer, () => [{ id: 1 }, { id: 2 }]);
+  assert.match(drawer.innerHTML, /2 holds/);
+  assert.match(drawer.innerHTML, /not checked against Home Assistant/i);
+  assert.match(drawer.innerHTML, /id="bulkNote"/);
+  assert.match(drawer.innerHTML, /submitBulkClear\(\)/);
+  assert.doesNotMatch(drawer.innerHTML, /verified_succeeded|It did happen/);
+});
+
+test('submitBulkClear posts every open hold id as dismissed with the note and refuses an empty note', async () => {
+  const src = line(/async function submitBulkClear\(\)\{.*\n/);
+  const calls = [];
+  const mk = (note) => new Function('api', 'notify', 'load', 'historyPage', 'drawer', 'openHolds', 'bulkNote', 'bulkErr', 'activePage', 'route',
+    src + '; return submitBulkClear;')(
+    async (u, o) => { calls.push([u, o]); return { cleared: 2, skipped: [] }; }, () => {}, async () => {}, () => {}, { classList: { remove() {} } },
+    () => [{ id: 4 }, { id: 9 }], { value: note }, { textContent: '' }, 'Recent activity', () => {});
+  await mk('   ')();
+  assert.equal(calls.length, 0);
+  await mk('Bulk-cleared by Karthik')();
+  assert.equal(calls[0][0], '/api/operations/resolve-bulk');
+  assert.deepEqual(calls[0][1].body, { operation_ids: [4, 9], resolution: 'dismissed', note: 'Bulk-cleared by Karthik' });
+});
