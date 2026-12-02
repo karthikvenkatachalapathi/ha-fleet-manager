@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import json
 import re
+import secrets
 import smtplib
+import socket
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -12,6 +15,7 @@ import os
 from urllib.parse import urlparse
 
 import httpx
+from sqlalchemy import event, update as sql_update
 from sqlalchemy.orm import Session
 
 from ..models import (
@@ -21,6 +25,7 @@ from ..models import (
     Instance,
     JobRun,
     Notification,
+    NotificationOutbox,
     Operation,
     PolicySetting,
     UpdateRecord,
@@ -29,9 +34,10 @@ from ..models import (
 from ..settings import APP_TIMEZONE
 from .audit import audit
 from .credentials import CredentialService
-from .ha_adapter import HomeAssistantAdapter, persist_instance_health, sync_updates
-from .release_parser import parse_breaking_sections
-from .reliability import create_operation, safe_append_diagnostic, safe_exception_message
+from .ha_adapter import HomeAssistantAdapter, persist_instance_health, sync_updates, _wall_clock
+from .release_parser import parse_breaking_sections, BREAKING_PATTERN
+from .secret_settings import decrypt_secret_fields
+from .reliability import create_operation, safe_append_diagnostic, safe_exception_message, OperationBlocked
 
 try:
     from zoneinfo import ZoneInfo
@@ -52,7 +58,7 @@ DEFAULT_AUTO_POLICY = {
     'core_haos_manual_only': True,
 }
 MAX_RELEASE_BYTES = 250_000
-BREAKING_RE = re.compile(r'(breaking changes?|backward.?incompatible|action required|migration required|manual migration|deprecated|removed|upgrade notes?)', re.I)
+BREAKING_RE = re.compile(rf'({BREAKING_PATTERN})', re.I)
 UPDATE_FEATURE_BACKUP = 8
 DEFAULT_NOTIFICATION_SETTINGS = {
     'ntfy_enabled': False,
@@ -78,8 +84,17 @@ DEFAULT_NOTIFICATION_SETTINGS = {
 
 def normalized_policy(policy: dict | None = None) -> dict:
     merged = {**DEFAULT_AUTO_POLICY, **(policy or {})}
+    # A stored row can predate validation. A wrongly-typed field falls back to the SAFE DEFAULT for that field
+    # (never to an empty list, which would silently drop exclusions) instead of raising or splitting a string.
     for key in ('excluded_categories', 'excluded_stacks', 'safe_categories'):
-        merged[key] = [str(x).strip() for x in (merged.get(key) or []) if str(x).strip()]
+        value = merged.get(key)
+        if not isinstance(value, list) or not all(isinstance(x, str) for x in value):
+            merged[key] = list(DEFAULT_AUTO_POLICY[key])
+        else:
+            merged[key] = [x.strip() for x in value if x.strip()]
+    for key in ('auto_execute_enabled', 'requires_public_release_notes', 'block_on_breaking_or_action_required', 'core_haos_manual_only'):
+        if not isinstance(merged.get(key), bool):
+            merged[key] = DEFAULT_AUTO_POLICY[key]
     return merged
 
 
@@ -103,11 +118,14 @@ def _load_json_setting(db: Session, key: str, default: dict) -> dict:
         return dict(default)
     if not isinstance(value, dict):
         return dict(default)
-    return {**default, **value}
+    return {**default, **decrypt_secret_fields(key, value)}
 
 
 def load_notification_settings(db: Session) -> dict:
     return _load_json_setting(db, 'notification_settings', DEFAULT_NOTIFICATION_SETTINGS)
+
+
+NOTIFY_SEND_TOTAL_SECONDS = 20   # whole send; httpx/smtplib timeouts are per read, so a trickling endpoint evades them
 
 
 def _send_ntfy(cfg: dict, title: str, body: str) -> None:
@@ -118,14 +136,14 @@ def _send_ntfy(cfg: dict, title: str, body: str) -> None:
     headers = {'Title': title}
     if cfg.get('ntfy_token'):
         headers['Authorization'] = f"Bearer {cfg['ntfy_token']}"
-    with httpx.Client(timeout=15, trust_env=False) as client:
+    with httpx.Client(timeout=15, trust_env=False) as client, _wall_clock(client, NOTIFY_SEND_TOTAL_SECONDS):
         client.post(f'{url}/{topic}', content=body.encode(), headers=headers).raise_for_status()
 
 
 def _send_pushover(cfg: dict, title: str, body: str) -> None:
     if not cfg.get('pushover_user_key') or not cfg.get('pushover_app_token'):
         raise ValueError('Pushover user key and application token are required')
-    with httpx.Client(timeout=15, trust_env=False) as client:
+    with httpx.Client(timeout=15, trust_env=False) as client, _wall_clock(client, NOTIFY_SEND_TOTAL_SECONDS):
         client.post(
             'https://api.pushover.net/1/messages.json',
             data={'token': cfg['pushover_app_token'], 'user': cfg['pushover_user_key'], 'title': title, 'message': body},
@@ -136,7 +154,7 @@ def _send_telegram(cfg: dict, title: str, body: str) -> None:
     if not cfg.get('telegram_bot_token') or not cfg.get('telegram_chat_id'):
         raise ValueError('Telegram bot token and chat ID are required')
     url = f"https://api.telegram.org/bot{cfg['telegram_bot_token']}/sendMessage"
-    with httpx.Client(timeout=15, trust_env=False) as client:
+    with httpx.Client(timeout=15, trust_env=False) as client, _wall_clock(client, NOTIFY_SEND_TOTAL_SECONDS):
         client.post(url, json={'chat_id': cfg['telegram_chat_id'], 'text': f'{title}\n\n{body}'}).raise_for_status()
 
 
@@ -150,14 +168,158 @@ def _send_email(cfg: dict, title: str, body: str) -> None:
     msg['To'] = cfg['email_to']
     msg.set_content(body)
     with smtplib.SMTP(cfg['smtp_host'], int(cfg.get('smtp_port') or 587), timeout=15) as smtp:
-        smtp.starttls()
-        if cfg.get('smtp_username') or cfg.get('smtp_password'):
-            smtp.login(cfg.get('smtp_username') or '', cfg.get('smtp_password') or '')
-        smtp.send_message(msg)
+        def _cut():
+            try:
+                if smtp.sock is not None:
+                    smtp.sock.shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
+        watchdog = threading.Timer(NOTIFY_SEND_TOTAL_SECONDS, _cut); watchdog.daemon = True; watchdog.start()
+        try:
+            _send_email_session(smtp, cfg, msg)
+        finally:
+            watchdog.cancel()
 
 
-def dispatch_notification(db: Session, notification: Notification) -> dict[str, str]:
-    """Send a DB notification through every enabled outbound channel.
+def _send_email_session(smtp, cfg: dict, msg) -> None:
+    smtp.starttls()
+    if cfg.get('smtp_username') or cfg.get('smtp_password'):
+        smtp.login(cfg.get('smtp_username') or '', cfg.get('smtp_password') or '')
+    smtp.send_message(msg)
+
+
+OUTBOX_MAX_ATTEMPTS = 6          # failed deliveries per alert before it is parked as 'failed'
+OUTBOX_CLAIM_TIMEOUT_S = 600     # a 'sending' row older than this was abandoned by a crashed process
+OUTBOX_SENT_RETENTION_DAYS = 7
+OUTBOX_FAILED_RETENTION_DAYS = 30
+
+
+def dispatch_notification(db: Session, notification: Notification) -> None:
+    """Record an outbound alert in the outbox, in the caller's transaction.
+
+    The row commits or rolls back together with the action, so a rolled-back action sends nothing and a
+    crash after commit cannot lose the alert (drain_outbox picks it up). An immediate send is attempted right
+    after the commit; its failure never reaches the caller. Delivery is at-least-once.
+    """
+    if notification.id is None:
+        db.flush()
+    rows = db.info.setdefault('outbox_rows', {})
+    row = rows.get(notification.id)
+    if row is None:
+        row = NotificationOutbox(notification_id=notification.id, instance_id=notification.instance_id,
+                                 title=notification.title, body=notification.body)
+        db.add(row)
+        rows[notification.id] = row
+    else:  # same notification re-dispatched inside one transaction: send its latest text once
+        row.title, row.body = notification.title, notification.body
+    db.flush()
+    if not db.info.get('notification_hooks_installed'):
+        db.info['notification_hooks_installed'] = True
+        event.listen(db, 'after_commit', _flush_pending_notifications)
+        event.listen(db, 'after_rollback', _discard_pending_notifications)
+
+
+def _discard_pending_notifications(session) -> None:
+    session.info.pop('outbox_rows', None)
+
+
+def _flush_pending_notifications(session) -> None:
+    rows = session.info.pop('outbox_rows', None)
+    if not rows:
+        return
+    ids = [r.id for r in rows.values() if r.id is not None]
+    try:
+        drain_outbox(only_ids=ids)
+    except Exception:
+        pass  # the primary already committed; the scheduled drain retries
+
+
+def _backoff_seconds(attempts: int) -> int:
+    return min(3600, 60 * (2 ** max(0, attempts - 1)))
+
+
+def drain_outbox(*, only_ids: list[int] | None = None, limit: int = 25) -> int:
+    """Send due outbox rows. Safe to call from several processes: each row is claimed with a compare-and-set,
+    and channels already delivered are never re-sent. Returns the number of rows fully delivered."""
+    from datetime import timedelta
+    from ..db import SessionLocal
+    done = 0
+    with SessionLocal() as db:
+        t = now()
+        q = db.query(NotificationOutbox.id)
+        if only_ids is not None:
+            q = q.filter(NotificationOutbox.id.in_(only_ids), NotificationOutbox.status == 'pending')
+        else:
+            q = q.filter(
+                ((NotificationOutbox.status == 'pending') & (NotificationOutbox.next_attempt_at <= t)) |
+                ((NotificationOutbox.status == 'sending') & (NotificationOutbox.claimed_at <= t - timedelta(seconds=OUTBOX_CLAIM_TIMEOUT_S))))
+        ids = [r[0] for r in q.order_by(NotificationOutbox.id).limit(limit).all()]
+    for oid in ids:
+        with SessionLocal() as db:
+            row = db.get(NotificationOutbox, oid)
+            if not row or row.status not in ('pending', 'sending'):
+                continue
+            prior = row.status
+            claimed = db.execute(sql_update(NotificationOutbox).where(
+                NotificationOutbox.id == oid, NotificationOutbox.status == prior,
+                NotificationOutbox.claimed_at.is_(None) if row.claimed_at is None else NotificationOutbox.claimed_at == row.claimed_at)
+                .values(status='sending', claimed_at=now()).execution_options(synchronize_session=False)).rowcount
+            db.commit()
+            if not claimed:
+                continue
+            db.expire_all()
+            row = db.get(NotificationOutbox, oid)
+            delivered = set(json.loads(row.delivered_json or '[]'))
+            item = _PendingNotification({'id': row.notification_id, 'title': row.title, 'body': row.body,
+                                         'instance_id': row.instance_id})
+            def progress(channel: str, _row=row, _db=db, _delivered=delivered):
+                _delivered.add(channel)
+                _row.delivered_json = json.dumps(sorted(_delivered))
+                _db.commit()   # a crash after this point never re-sends this channel
+            try:
+                results = _deliver(db, item, skip=delivered, progress=progress)
+            except Exception as exc:
+                results = {'_': f'failed:{type(exc).__name__}'}
+            failed = {c: r for c, r in results.items() if r.startswith('failed')}
+            row = db.get(NotificationOutbox, oid)
+            if not failed:
+                row.status, row.sent_at, row.claimed_at, row.last_error = 'sent', now(), None, None
+                done += 1
+            else:
+                row.attempts = (row.attempts or 0) + 1
+                row.last_error = ', '.join(f'{c}:{r}' for c, r in failed.items())[:300]
+                row.claimed_at = None
+                if row.attempts >= OUTBOX_MAX_ATTEMPTS:
+                    row.status = 'failed'
+                else:
+                    row.status = 'pending'
+                    row.next_attempt_at = now() + timedelta(seconds=_backoff_seconds(row.attempts))
+            db.commit()
+    with SessionLocal() as db:   # retention
+        t = now()
+        db.query(NotificationOutbox).filter(NotificationOutbox.status == 'sent',
+            NotificationOutbox.sent_at < t - timedelta(days=OUTBOX_SENT_RETENTION_DAYS)).delete(synchronize_session=False)
+        db.query(NotificationOutbox).filter(NotificationOutbox.status == 'failed',
+            NotificationOutbox.created_at < t - timedelta(days=OUTBOX_FAILED_RETENTION_DAYS)).delete(synchronize_session=False)
+        db.commit()
+    return done
+
+
+class _PendingNotification:
+    def __init__(self, item):
+        self.id, self.title, self.body, self.instance_id = item['id'], item['title'], item['body'], item['instance_id']
+
+
+def _audit_quietly(db, **kwargs) -> None:
+    """Audit a delivery outcome; a failing audit write must never abort delivery to other channels."""
+    try:
+        audit(db, **kwargs)
+    except Exception:
+        db.rollback()
+
+
+def _deliver(db: Session, notification, skip=(), progress=None) -> dict[str, str]:
+    """Send a notification through every enabled outbound channel (immediate).
 
     Dispatch failures are audited but never prevent the dashboard notification
     from being created. Secrets are intentionally excluded from audit metadata.
@@ -171,13 +333,13 @@ def dispatch_notification(db: Session, notification: Notification) -> dict[str, 
     }
     results: dict[str, str] = {}
     for channel, (enabled_key, sender) in senders.items():
-        if not cfg.get(enabled_key):
+        if not cfg.get(enabled_key) or channel in skip:
             continue
         try:
             sender(cfg, notification.title, notification.body)
         except Exception as exc:
             results[channel] = f'failed:{type(exc).__name__}'
-            audit(
+            _audit_quietly(
                 db,
                 action='notification_dispatch_failed',
                 resource_type='notification',
@@ -188,7 +350,9 @@ def dispatch_notification(db: Session, notification: Notification) -> dict[str, 
             )
         else:
             results[channel] = 'sent'
-            audit(
+            if progress:
+                progress(channel)
+            _audit_quietly(
                 db,
                 action='notification_dispatch_sent',
                 resource_type='notification',
@@ -224,31 +388,70 @@ def append_vault_update_log(title: str, lines: list[str]) -> None:
         f.write(entry)
 
 
+RELEASE_MAX_REDIRECTS = 4
+RELEASE_FETCH_TOTAL_SECONDS = 20   # whole fetch, all hops; httpx timeouts are per read and a trickle evades them
+RELEASE_ALLOWED_PORTS = {80, 443}
+
+
 def _public_release_url(url: str | None) -> bool:
+    """True only for http(s) URLs whose host resolves exclusively to globally routable addresses.
+    The URL comes from HA state attributes, so a compromised or misconfigured home must not be able to
+    aim this fetch (and the stored/returned body) at loopback, LAN, link-local or metadata services."""
+    import ipaddress
+    import socket
     if not url:
         return False
-    p = urlparse(url)
-    if p.scheme not in {'http', 'https'} or not p.hostname:
+    try:
+        p = urlparse(url)
+        host = (p.hostname or '').lower()
+        if p.scheme not in {'http', 'https'} or not host or p.username or p.password:
+            return False
+        if p.port not in (None, *RELEASE_ALLOWED_PORTS):
+            return False
+        if host == 'localhost' or host.endswith(('.local', '.localhost', '.internal', '.lan')):
+            return False
+        try:
+            addrs = [ipaddress.ip_address(host)]
+        except ValueError:
+            addrs = [ipaddress.ip_address(info[4][0].split('%')[0])
+                     for info in socket.getaddrinfo(host, p.port or (443 if p.scheme == 'https' else 80), proto=socket.IPPROTO_TCP)]
+        return bool(addrs) and all(a.is_global for a in addrs)
+    except (ValueError, OSError):
         return False
-    host = p.hostname.lower()
-    if host in {'localhost'} or host.endswith('.local'):
-        return False
-    return True
 
 
 def fetch_release_notes(url: str | None) -> tuple[str | None, str | None]:
+    """Fetch release notes with every hop validated: redirects are followed manually (so each Location is
+    re-checked), the hop count is bounded, and the body is streamed and cut at MAX_RELEASE_BYTES.
+    Known limit: DNS is resolved again by the HTTP client at connect time, so a rebinding DNS server can
+    still answer differently; closing that needs connecting to the validated IP."""
+    from urllib.parse import urljoin
     if not _public_release_url(url):
         return None, 'missing_or_non_public_release_url'
     try:
-        with httpx.Client(follow_redirects=True, timeout=20, trust_env=False, headers={'User-Agent': 'HomeAssistantFleetManager/automation'}) as client:
-            assert url is not None
-            r = client.get(url)
-            r.raise_for_status()
-            text = r.text[:MAX_RELEASE_BYTES]
-            text = re.sub(r'<(script|style|iframe|object|embed)[\s\S]*?</\1>', '', text, flags=re.I)
-            text = re.sub(r'<[^>]+>', ' ', text)
-            text = re.sub(r'\s+', ' ', text).strip()
-            return text[:50000], None
+        current = url
+        with httpx.Client(follow_redirects=False, timeout=20, trust_env=False, headers={'User-Agent': 'HomeAssistantFleetManager/automation'}) as client, \
+                _wall_clock(client, RELEASE_FETCH_TOTAL_SECONDS):
+            for _hop in range(RELEASE_MAX_REDIRECTS + 1):
+                assert current is not None
+                with client.stream('GET', current) as r:
+                    if r.is_redirect and r.headers.get('location'):
+                        current = urljoin(current, r.headers['location'])
+                        if not _public_release_url(current):
+                            return None, 'missing_or_non_public_release_url'
+                        continue
+                    r.raise_for_status()
+                    raw = bytearray()
+                    for chunk in r.iter_bytes():
+                        raw += chunk
+                        if len(raw) >= MAX_RELEASE_BYTES:
+                            break
+                    text = bytes(raw[:MAX_RELEASE_BYTES]).decode(r.encoding or 'utf-8', errors='replace')
+                text = re.sub(r'<(script|style|iframe|object|embed)[\s\S]*?</\1>', '', text, flags=re.I)
+                text = re.sub(r'<[^>]+>', ' ', text)
+                text = re.sub(r'\s+', ' ', text).strip()
+                return text[:50000], None
+            return None, 'release_fetch_failed:TooManyRedirects'
     except Exception as exc:
         return None, f'release_fetch_failed:{type(exc).__name__}'
 
@@ -428,15 +631,23 @@ def _poll_update_install_result(adapter: HomeAssistantAdapter, entity_id: str, t
 
 
 
-def _restart_repair_issues(adapter: HomeAssistantAdapter) -> list[dict]:
+def _restart_repair_issues(adapter: HomeAssistantAdapter) -> list[dict] | None:
     """Return active HA repair issues that mean the install is not fully complete yet."""
     issues: list[dict] = []
     try:
         raw_issues = adapter.list_repairs()
     except Exception:
-        return issues
+        return None  # unavailable evidence is not a verified empty repair list
+    if not isinstance(raw_issues, list) or any(not isinstance(i, dict) for i in raw_issues):
+        return None
     for issue in raw_issues:
-        placeholders = issue.get('translation_placeholders') or {}
+        if not isinstance(issue.get('domain'), str) or not issue['domain'] or not isinstance(issue.get('issue_id'), str) or not issue['issue_id']:
+            return None
+        placeholders = issue.get('translation_placeholders')
+        if placeholders is None:
+            placeholders = {}
+        if not isinstance(placeholders, dict):
+            return None
         text = ' '.join(str(x or '') for x in [
             issue.get('domain'),
             issue.get('issue_id'),
@@ -455,163 +666,157 @@ def _restart_repair_issues(adapter: HomeAssistantAdapter) -> list[dict]:
             })
     return issues
 
-def install_update(db: Session, inst: Instance, update: UpdateRecord, *, actor: str = 'automation') -> Operation:
-    token = CredentialService().get_instance_token(db, inst.id)
+def install_update(db: Session, inst: Instance, update: UpdateRecord, *, actor: str = 'automation', batch_id=None, dispatch_guard=None) -> Operation:
+    """Reserve and commit before I/O; exactly one version-pinned POST per intent."""
+    target, entity, iid, uid = update.available_version, update.entity_id, inst.id, update.id
+    if not target:
+        raise ValueError('missing_target_version')
+    key = f'update_install:{iid}:{entity}:{target}'
+    unresolved = db.query(Operation).filter(Operation.idempotency_key == key, Operation.status.in_(['outcome_unknown', 'manual_intervention_required'])).first()
+    if unresolved:
+        return unresolved
+    token = CredentialService().get_instance_token(db, iid)
     adapter = HomeAssistantAdapter(inst, token)
-    target = update.available_version or 'latest'
-    op = create_operation(db, kind='update_install', instance=inst,
-                          idempotency_key=f'update_install:{inst.id}:{update.entity_id}:{target}',
-                          recovery_action='reconcile_install',
-                          details={'update_id': update.id, 'entity_id': update.entity_id, 'target_version': target, 'actor': actor})
-    if op.status in {'succeeded', 'accepted', 'action_required'}:
+    op = create_operation(db, kind='update_install', instance=inst, idempotency_key=key,
+                          recovery_action='reconcile_install', batch_id=batch_id, deadline_seconds=1800,
+                          details={'update_id': uid, 'entity_id': entity, 'target_version': target, 'actor': actor, 'dispatch_protocol': 2})
+    if op.started_at is not None or op.status != 'queued':
         return op
-    op.status = 'running'; op.state = 'Preflight'; op.started_at = now(); op.attempt_count = (op.attempt_count or 0) + 1
-    db.flush()
-    before = adapter.get(f'/api/states/{update.entity_id}')
+    op.status = 'running'; op.state = 'Preflight'; op.started_at = now(); op.attempt_count = 1
+    db.commit()  # durable intent and released SQLite writer before the first GET
+    details = json.loads(op.details_json or '{}')
+    try:
+        before = adapter.get(f'/api/states/{entity}')
+    except Exception as exc:
+        op.status = 'failed'; op.state = 'Preflight failed — nothing dispatched'
+        op.error_code = type(exc).__name__; op.ended_at = now(); db.commit()
+        return op
     attrs = before.get('attributes') or {}
-    if attrs.get('latest_version') != update.available_version:
-        op.state = 'Blocked'; op.status = 'blocked'; op.ended_at = now(); op.details_json = json.dumps({'reason': 'target_version_changed', 'expected': update.available_version, 'actual': attrs.get('latest_version')})
+    in_progress = bool(attrs.get('in_progress')) or before.get('state') in {'installing', 'updating'}
+    already_installed = attrs.get('installed_version') == target and not in_progress
+    if not already_installed and attrs.get('latest_version') != target:
+        op.status = 'blocked'; op.state = 'target_version_changed'; op.ended_at = now()
+        details.update(reason='target_version_changed', expected=target, actual=attrs.get('latest_version'))
+        op.details_json = json.dumps(details); db.commit()
         return op
-    op.state = 'Installing'; db.flush()
-    payload = {'entity_id': update.entity_id}
-    if update.available_version:
-        payload['version'] = update.available_version
-    supported = int(attrs.get('supported_features') or 0)
-    if supported & UPDATE_FEATURE_BACKUP:
+    payload = {'entity_id': entity, 'version': target}
+    if int(attrs.get('supported_features') or 0) & UPDATE_FEATURE_BACKUP:
         payload['backup'] = True
-    response = None
-    post_exception = None
-    install_attempts: list[dict] = []
-    success = False
-    after: dict = {'state': 'unknown'}
-    after_attrs: dict = {}
-    observations: list[dict] = []
-    op.state = 'Installing'; db.flush()
-    payload_variants = [payload]
-    if payload.get('version'):
-        latest_payload = {k: v for k, v in payload.items() if k != 'version'}
-        payload_variants.append(latest_payload)
-    stop_attempts = False
-    for service_attempt in range(1, 4):
-        for variant_index, attempt_payload in enumerate(payload_variants, start=1):
-            attempt_exception = None
-            try:
-                response = adapter.post('/api/services/update/install', attempt_payload)
-                install_attempts.append({'attempt': service_attempt, 'variant': variant_index, 'service_payload': attempt_payload, 'service_response': 'ok'})
-            except Exception as exc:
-                # Some Home Assistant update platforms reject an explicit version but accept "install latest".
-                # Poll before reporting; do not mark a persistent 5xx as success just because preflight passed.
-                attempt_exception = {'type': type(exc).__name__, 'message': safe_exception_message(exc)}
-                post_exception = attempt_exception
-                install_attempts.append({'attempt': service_attempt, 'variant': variant_index, 'service_payload': attempt_payload, 'error_type': attempt_exception['type'], 'error': attempt_exception['message']})
-            op.state = 'Validating'; db.flush()
-            success, after, after_attrs, attempt_observations = _poll_update_install_result(adapter, update.entity_id, update.available_version)
-            observations.extend(attempt_observations)
-            observed_state = after.get('state') not in {None, 'unknown'}
-            made_progress = (
-                bool(after_attrs.get('in_progress'))
-                or (after_attrs.get('installed_version') is not None and after_attrs.get('installed_version') != attrs.get('installed_version'))
-                or (observed_state and after.get('state') in {'installing', 'updating'})
-            )
-            if success or made_progress or not attempt_exception:
-                stop_attempts = True
-                break
-        if stop_attempts:
-            break
-        # A POST exception is ambiguous.  We already reconciled HA state via
-        # the poll above; do not submit this non-idempotent action again.
-        if post_exception:
-            break
-        if service_attempt < 3:
-            op.state = f'Retrying install after Home Assistant error ({service_attempt}/3)'; db.flush()
+    post_exception, response, post_attempted = None, None, False
+    if not already_installed and not in_progress:
+        # Authorization is checked again immediately before reservation/dispatch.
+        if dispatch_guard:
+            dispatch_guard()
+        op.status = 'accepted'; op.state = 'Dispatch reserved; verification pending'
+        details.update(service_payload=payload, dispatch_reserved=True)
+        op.details_json = json.dumps(details); db.commit()
+        try:
+            if dispatch_guard:
+                dispatch_guard()  # fence/reauthorize after reservation, adjacent to the POST
+            post_attempted = True
+            response = adapter.post('/api/services/update/install', payload)
+        except Exception as exc:
+            from .bulk import LostLease, DispatchDenied
+            if isinstance(exc, (LostLease, DispatchDenied)):
+                raise
+            post_exception = {'type': type(exc).__name__, 'message': safe_exception_message(exc)}
+        # Neither a timeout nor 5xx proves rejection. Never fall back to an unpinned
+        # 'latest' request and never replay this non-idempotent service call.
+    db.commit()
+    success, after, after_attrs, observations = _poll_update_install_result(adapter, entity, target, attempts=1, delay=0)
     restart_repairs = _restart_repair_issues(adapter) if success else []
     if success:
         update.installation_state = 'installed'
-        update.installed_version = after_attrs.get('installed_version') or update.available_version
-        update.available_version = after_attrs.get('latest_version') or update.available_version
-        update.raw_json = json.dumps(after or {}, default=str)[:20000]
+        update.installed_version = target
+        update.available_version = after_attrs.get('latest_version') or target
+        update.raw_json = json.dumps(after, default=str)[:20000]
         update.approval_state = 'not_required'
-        if restart_repairs:
-            op.state = 'Installed — restart required'
-            op.status = 'action_required'
-            update.restart_required = True
+        if restart_repairs is None:
+            op.status = 'verification_pending'; op.state = 'Installed — restart clearance unverified'; op.ended_at = None
         else:
-            op.state = 'Succeeded'
-            op.status = 'succeeded'
-    elif post_exception:
-        observed_state = after.get('state') not in {None, 'unknown'}
-        made_progress = (
-            bool(after_attrs.get('in_progress'))
-            or (after_attrs.get('installed_version') is not None and after_attrs.get('installed_version') != attrs.get('installed_version'))
-            or (observed_state and after.get('state') in {'installing', 'updating'})
-        )
-        if made_progress:
-            op.state = 'Accepted by Home Assistant; verification pending'
-            op.status = 'accepted'
-            update.raw_json = json.dumps(after or {}, default=str)[:20000]
-        else:
-            op.state = 'Load failed — Home Assistant rejected update install'
-            op.status = 'outcome_unknown'
-            create_notification(db, severity='critical', title=f'Home Assistant update failed: {inst.friendly_name} / {update.component}', body=f'Install service failed for {update.entity_id}; version stayed at {attrs.get("installed_version") or "unknown"}. Check the instance directly.', instance_id=inst.id, update_id=update.id)
+            update.restart_required = bool(restart_repairs)
+            op.status = 'action_required' if restart_repairs else 'succeeded'
+            op.state = 'Installed — restart required' if restart_repairs else 'Succeeded'
+            op.ended_at = now()
     else:
-        op.state = 'Manual Intervention Required'
-        op.status = 'manual_intervention_required'
-        create_notification(db, severity='critical', title=f'Home Assistant update needs manual validation: {inst.friendly_name} / {update.component}', body=f'Install service returned but update still appears pending for {update.entity_id}.', instance_id=inst.id, update_id=update.id)
-    op.ended_at = now()
-    op.details_json = json.dumps({'update_id': update.id, 'entity_id': update.entity_id, 'target_version': update.available_version, 'backup_requested': bool(payload.get('backup')), 'service_payload': payload, 'service_response': response, 'post_exception': post_exception, 'install_attempts': install_attempts, 'restart_repairs': restart_repairs if 'restart_repairs' in locals() else [], 'before': {'state': before.get('state'), 'installed_version': attrs.get('installed_version'), 'latest_version': attrs.get('latest_version'), 'in_progress': attrs.get('in_progress'), 'update_percentage': attrs.get('update_percentage')}, 'after': {'state': after.get('state'), 'installed_version': after_attrs.get('installed_version'), 'latest_version': after_attrs.get('latest_version'), 'in_progress': after_attrs.get('in_progress'), 'update_percentage': after_attrs.get('update_percentage')}, 'validation_observations': observations[-12:]})
-    safe_append_diagnostic(lambda: append_vault_update_log(
-        f'{ct_now()} — {inst.friendly_name} — {update.component}',
-        [
-            f'- Instance: {inst.friendly_name}',
-            f'- Entity: `{update.entity_id}`',
-            f'- Version: `{attrs.get("installed_version")}` → `{update.available_version}`',
-            f'- Category: {update.category}',
-            f'- Actor: {actor}',
-            f'- Result: {op.state}',
-            f'- Release URL: {update.release_url or "not provided"}',
-            f'- Operation ID: {op.id}',
-        ],
-    ))
-    audit_action = 'update_install_action_required' if op.status == 'action_required' else ('update_install_executed' if op.status != 'accepted' else 'update_install_accepted_unverified')
-    audit(db, action=audit_action, resource_type='update_record', resource_id=update.id, instance_id=inst.id, result=op.status, metadata={'operation_id': op.id, 'target_version': update.available_version, 'actor': actor, 'post_exception': post_exception.get('type') if post_exception else None})
+        # A successful HTTP response is only acceptance, not verified installation.
+        progressing = bool(after_attrs.get('in_progress')) or after.get('state') in {'installing', 'updating'}
+        op.status = 'outcome_unknown' if post_exception and not progressing else 'accepted'
+        op.state = 'Accepted by Home Assistant; verification pending' if not post_exception or progressing else 'Install outcome unverified; inspect Home Assistant'
+        op.ended_at = now() if op.status == 'outcome_unknown' else None
+        if post_exception:
+            op.error_code = post_exception['type']
+            if not post_attempted:
+                op.status = 'blocked'; op.state = 'Authorization rejected before dispatch'; op.ended_at = now()
+    update.raw_json = json.dumps(after, default=str)[:20000]
+    details.update(backup_requested=bool(payload.get('backup')), service_payload=payload,
+                   service_response='accepted' if response is not None else None,
+                   post_exception=post_exception, restart_repairs=restart_repairs,
+                   install_attempts=[] if already_installed or in_progress else [{'attempt': 1, 'service_payload': payload, 'error_type': post_exception['type'] if post_exception else None}],
+                   before={k: attrs.get(k) for k in ['installed_version', 'latest_version', 'in_progress', 'update_percentage']},
+                   after={k: after_attrs.get(k) for k in ['installed_version', 'latest_version', 'in_progress', 'update_percentage']},
+                   validation_observations=observations)
+    op.details_json = json.dumps(details, default=str)
+    audit(db, action='update_install_executed' if success else 'update_install_accepted_unverified', resource_type='update_record', resource_id=uid, instance_id=iid, result=op.status, metadata={'operation_id': op.id, 'target_version': target, 'actor': actor})
+    db.commit()
+    safe_append_diagnostic(lambda: append_vault_update_log(f'{ct_now()} — {inst.friendly_name} — {update.component}', [f'- Entity: `{entity}`', f'- Target: `{target}`', f'- Result: {op.state}', f'- Operation ID: {op.id}']))
     return op
 
 
-def skip_update(db: Session, inst: Instance, update: UpdateRecord, *, actor: str = 'user') -> Operation:
-    token = CredentialService().get_instance_token(db, inst.id)
+def skip_update(db: Session, inst: Instance, update: UpdateRecord, *, actor: str = 'user', batch_id=None, dispatch_guard=None) -> Operation:
+    target, entity, iid, uid = update.available_version, update.entity_id, inst.id, update.id
+    if not target:
+        raise ValueError('missing_target_version')
+    key = f'update_skip:{iid}:{entity}:{target}'
+    unresolved = db.query(Operation).filter(Operation.idempotency_key == key, Operation.status == 'outcome_unknown').first()
+    if unresolved:
+        return unresolved
+    token = CredentialService().get_instance_token(db, iid)
     adapter = HomeAssistantAdapter(inst, token)
-    target = update.available_version or 'latest'
-    op = create_operation(db, kind='update_skip', instance=inst,
-                          idempotency_key=f'update_skip:{inst.id}:{update.entity_id}:{target}',
-                          recovery_action='reconcile_skip',
-                          details={'update_id': update.id, 'entity_id': update.entity_id, 'target_version': target, 'actor': actor})
-    if op.status in {'succeeded', 'accepted', 'verification_pending', 'outcome_unknown'}:
+    op = create_operation(db, kind='update_skip', instance=inst, idempotency_key=key, batch_id=batch_id,
+                          recovery_action='reconcile_skip', details={'update_id': uid, 'entity_id': entity, 'target_version': target, 'actor': actor, 'dispatch_protocol': 2})
+    if op.started_at is not None or op.status != 'queued':
         return op
-    op.state = 'Skipping'; op.status = 'running'; op.started_at = now(); op.attempt_count = (op.attempt_count or 0) + 1
-    db.flush()
-    payload = {'entity_id': update.entity_id}
-    # HA's update.skip skips the current latest version for the entity; passing version is not universally supported.
+    op.state = 'Skip preflight'; op.status = 'running'; op.started_at = now(); op.attempt_count = 1
+    db.commit()
+    details = json.loads(op.details_json or '{}')
+    post_attempted = False
     try:
-        response = adapter.post('/api/services/update/skip', payload)
-        state = adapter.get(f'/api/states/{update.entity_id}')
-        attrs = state.get('attributes') or {}
-        verified = attrs.get('skipped_version') == update.available_version or state.get('state') in {'off', 'skipped'}
-        if not verified:
-            op.state = 'Verification pending'; op.status = 'verification_pending'; op.ended_at = now()
-            op.details_json = json.dumps({'update_id': update.id, 'entity_id': update.entity_id, 'target_version': update.available_version, 'service_payload': payload, 'service_response': response, 'verification': 'not_observable'})
+        before = adapter.get(f'/api/states/{entity}')
+        if (before.get('attributes') or {}).get('latest_version') != target:
+            op.status = 'blocked'; op.state = 'target_version_changed'; op.ended_at = now(); db.commit()
             return op
-        update.skip_state = 'skipped'
-        update.installation_state = 'skipped'
-        op.state = 'Skipped'; op.status = 'succeeded'; op.ended_at = now()
-        op.details_json = json.dumps({'update_id': update.id, 'entity_id': update.entity_id, 'target_version': update.available_version, 'service_payload': payload, 'service_response': response})
-        audit(db, action='update_skipped', resource_type='update_record', resource_id=update.id, instance_id=inst.id, result='success', metadata={'operation_id': op.id, 'actor': actor})
+        if dispatch_guard:
+            dispatch_guard()
+        op.status = 'verification_pending'; op.state = 'Skip dispatch reserved'
+        details['dispatch_reserved'] = True; op.details_json = json.dumps(details)
+        db.commit()
+        if dispatch_guard:
+            dispatch_guard()  # same post-reservation fence as install
+        post_attempted = True
+        adapter.post('/api/services/update/skip', {'entity_id': entity})
+        state = adapter.get(f'/api/states/{entity}')
+        attrs = state.get('attributes') or {}
+        verified = attrs.get('skipped_version') == target
+        if verified:
+            update.skip_state = 'skipped'; update.installation_state = 'skipped'
+            update.raw_json = json.dumps(state, default=str)[:20000]
+        op.status = 'succeeded' if verified else 'verification_pending'
+        op.state = 'Skipped' if verified else 'Verification pending'
+        op.ended_at = now() if verified else None
     except Exception as exc:
-        op.state = 'Skip outcome unknown'; op.status = 'outcome_unknown'; op.ended_at = now()
-        op.details_json = json.dumps({'update_id': update.id, 'entity_id': update.entity_id, 'target_version': update.available_version, 'service_payload': payload, 'error': {'type': type(exc).__name__, 'message': safe_exception_message(exc)}})
-        create_notification(db, severity='warning', title=f'Home Assistant skip failed: {inst.friendly_name} / {update.component}', body=safe_exception_message(exc), instance_id=inst.id, update_id=update.id)
-        audit(db, action='update_skip_failed', resource_type='update_record', resource_id=update.id, instance_id=inst.id, result='failed', metadata={'operation_id': op.id, 'error': type(exc).__name__})
+        from .bulk import LostLease, DispatchDenied
+        if isinstance(exc, (LostLease, DispatchDenied)):
+            raise
+        op.status = 'verification_pending' if post_attempted else 'blocked'
+        op.state = 'Skip outcome unverified; verification pending' if post_attempted else 'Skip rejected before dispatch'
+        op.ended_at = None if post_attempted else now()
+        op.error_code = type(exc).__name__
+        details['error'] = {'type': type(exc).__name__, 'message': safe_exception_message(exc)}
+    op.details_json = json.dumps(details)
+    audit(db, action='update_skipped' if op.status == 'succeeded' else 'update_skip_unverified', resource_type='update_record', resource_id=uid, instance_id=iid, result=op.status, metadata={'operation_id': op.id, 'actor': actor})
+    db.commit()
     return op
-
 
 def monitor_and_act(db: Session, *, auto_execute: bool = True, actor: str = 'automation') -> dict:
     job = JobRun(kind='monitor_and_act', status='running', started_at=now(), details_json='{}')
@@ -692,12 +897,21 @@ def monitor_and_act(db: Session, *, auto_execute: bool = True, actor: str = 'aut
 def create_instance_backup(db: Session, inst: Instance, *, actor: str = 'user') -> BackupRecord:
     token = CredentialService().get_instance_token(db, inst.id)
     adapter = HomeAssistantAdapter(inst, token)
-    op = create_operation(db, kind='backup_create', instance=inst,
+    request_id = secrets.token_urlsafe(12)
+    op = create_operation(db, kind='backup_create', instance=inst, request_id=request_id,
                           idempotency_key=f'backup_create:{inst.id}',
-                          recovery_action='verify_backup', details={'actor': actor}, deadline_seconds=900)
+                          recovery_action='verify_backup', details={'actor': actor, 'dispatch_protocol': 2}, deadline_seconds=900)
     existing = db.query(BackupRecord).filter(BackupRecord.details_json.like(f'%"operation_id": {op.id}%')).order_by(BackupRecord.id.desc()).first()
     if existing and op.status in {'succeeded', 'verification_pending', 'outcome_unknown'}:
         return existing
+    if existing and op.request_id != request_id:
+        # An earlier request already owns this backup and it is still unresolved (queued/running).
+        # Its send may have happened; never send a second backup. Return the existing record.
+        return existing
+    if op.request_id != request_id:
+        # An earlier request committed this intent but left no record (crash between commit and send). Its send may
+        # have reached HA, so never send a second backup over it; the startup/reconcile path resolves it.
+        raise OperationBlocked(f'backup operation {op.id} from an earlier request is unresolved')
     rec = BackupRecord(instance_id=inst.id, provider='home_assistant', status='running', started_at=now(), name=f'Fleet Manager backup {ct_now()}')
     db.add(rec); db.flush()
     details = {'actor': actor, 'operation_id': op.id, 'request_id': op.request_id,
@@ -736,9 +950,12 @@ def create_instance_backup(db: Session, inst: Instance, *, actor: str = 'user') 
                 # execution, so trying the next known backup service cannot
                 # duplicate a backup. Authentication/conflict errors and all
                 # transport/5xx failures remain ambiguous and stop immediately.
-                definitively_unsupported = status_code in {400, 404, 405, 422} or any(
-                    marker in message for marker in ('not found', 'unknown service', 'service not found')
+                server_or_transport = isinstance(exc, (TimeoutError, httpx.TimeoutException, httpx.TransportError)) or (
+                    status_code is not None and status_code >= 500
                 )
+                definitively_unsupported = not server_or_transport and (status_code in {400, 404, 405, 422} or any(
+                    marker in message for marker in ('not found', 'unknown service', 'service not found')
+                ))
                 if not definitively_unsupported:
                     # A timeout, disconnect, or 5xx may mean HA accepted the
                     # request. Never submit a second backup in that ambiguity.

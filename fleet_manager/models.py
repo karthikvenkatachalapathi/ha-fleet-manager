@@ -52,6 +52,8 @@ class Instance(Base):
     maintenance_window: Mapped[str | None] = mapped_column(String(200), nullable=True)
     update_policy: Mapped[str] = mapped_column(String(80), default='Manual')
     maintenance_hold: Mapped[bool] = mapped_column(Boolean, default=False)
+    # Max seconds one discovery pass may spend on this home. NULL = use the fleet default (120).
+    sync_budget_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
     credential_created_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     credential_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_successful_auth: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -176,6 +178,24 @@ class Notification(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     acknowledged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
+class NotificationOutbox(Base):
+    """Durable queue of outbound alerts. Written in the SAME transaction as the action that raised it, so a
+    crash between commit and send cannot lose the alert. Holds only title/body (no credentials)."""
+    __tablename__ = 'notification_outbox'
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    notification_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    instance_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    title: Mapped[str] = mapped_column(String(300))
+    body: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(20), default='pending', index=True)  # pending|sending|sent|failed
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    delivered_json: Mapped[str] = mapped_column(Text, default='[]')  # channels already delivered; never re-sent
+    last_error: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    next_attempt_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, index=True)
+    claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
 class BackupRecord(Base):
     __tablename__ = 'backup_records'
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -215,3 +235,47 @@ class PolicySetting(Base):
     value_json: Mapped[str] = mapped_column(Text, default='{}')
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+
+
+class ApiPrincipal(Base):
+    __tablename__ = 'api_principals'
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(120))
+    owner: Mapped[str] = mapped_column(String(160))
+    purpose: Mapped[str] = mapped_column(String(500))
+    role: Mapped[str] = mapped_column(String(20))
+    instance_ids_json: Mapped[str] = mapped_column(Text, default='[]')
+    all_instances: Mapped[bool] = mapped_column(Boolean, default=False)
+    include_future_instances: Mapped[bool] = mapped_column(Boolean, default=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_by: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+class ApiToken(Base):
+    __tablename__ = 'api_tokens'
+    id: Mapped[str] = mapped_column(String(80), primary_key=True)
+    principal_id: Mapped[int] = mapped_column(ForeignKey('api_principals.id'), index=True)
+    verifier: Mapped[str] = mapped_column(String(64))
+    created_by: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class DeletedInstanceArchive(Base):
+    """Secret-free record of a deleted home's operations and backups, kept 30 days (Karthik, 2026-12-01).
+    Deliberately has no foreign key to instances: the instance row is gone. Free-text and details fields
+    are never copied (that is where secrets hide)."""
+    __tablename__ = 'deleted_instance_archives'
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    original_instance_id: Mapped[int] = mapped_column(Integer, index=True)
+    friendly_name: Mapped[str] = mapped_column(String(160))
+    url_host: Mapped[str] = mapped_column(String(300))
+    deleted_by_user_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    deleted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    operations_total: Mapped[int] = mapped_column(Integer, default=0)
+    backups_total: Mapped[int] = mapped_column(Integer, default=0)
+    operations_json: Mapped[str] = mapped_column(Text, default='[]')
+    backups_json: Mapped[str] = mapped_column(Text, default='[]')
