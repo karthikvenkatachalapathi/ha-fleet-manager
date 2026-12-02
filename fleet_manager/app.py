@@ -821,10 +821,6 @@ def oidc_callback(request: Request, code: str | None = None, state: str | None =
     if not user:
         user = User(email=email, username=profile.get('preferred_username') or None, display_name=profile.get('name') or None, password_hash=ph.hash(secrets.token_urlsafe(32)), role='admin')
         db.add(user); db.flush()
-    elif not user.is_active:
-        audit(db, action='oidc_login_denied', resource_type='auth', result='failed', metadata={'reason': 'account_deactivated'})
-        db.commit()
-        return oidc_error_page('This account has been deactivated. Ask an administrator.', status_code=403)
     elif profile.get('name') and not user.display_name:
         user.display_name = profile.get('name')
     sess = create_session(db, user)
