@@ -648,6 +648,64 @@ def list_users(s=Depends(current_session), db: Session = Depends(get_db)):
     return [serialize_user_admin(u) for u in db.query(User).order_by(User.email).all()]
 
 
+class UserCreateIn(BaseModel):
+    email: str = Field(max_length=320)
+    username: str | None = Field(default=None, max_length=120)
+    display_name: str | None = Field(default=None, max_length=200)
+    role: str = 'read_only'
+    password: str | None = Field(default=None, max_length=1024)
+
+    @model_validator(mode='after')
+    def _valid(self):
+        self.email = self.email.strip().lower()
+        if not self.email or '@' not in self.email or ' ' in self.email:
+            raise ValueError('A valid email address is required')
+        if self.role not in PERMISSIONS:
+            raise ValueError('Unknown role')
+        if self.password is not None and len(self.password) < 12:
+            raise ValueError('Password must be at least 12 characters')
+        return self
+
+
+class UserPasswordIn(BaseModel):
+    password: str = Field(min_length=12, max_length=1024)
+
+
+@app.post('/api/users')
+def create_user_admin(data: UserCreateIn, s=Depends(csrf), db: Session = Depends(get_db)):
+    """Admin creates an account. With no password the account is SSO-only (unusable random password)."""
+    require_permission(s, 'manage_users')
+    username = (data.username or '').strip() or None
+    if db.query(User).filter(User.email == data.email).one_or_none():
+        raise HTTPException(409, 'A user with this email already exists')
+    if username and db.query(User).filter(User.username == username).one_or_none():
+        raise HTTPException(409, 'Username is already in use')
+    user = User(email=data.email, username=username, display_name=(data.display_name or '').strip() or None,
+                password_hash=ph.hash(data.password or secrets.token_urlsafe(32)), role=data.role, is_active=True)
+    db.add(user)
+    db.flush()
+    after = serialize_user_admin(user)
+    audit(db, action='user_created', resource_type='user', actor_user_id=s.user_id, resource_id=user.id, after=after,
+          metadata={'sign_in': 'password' if data.password else 'sso_only'})
+    db.commit()
+    return after
+
+
+@app.post('/api/users/{user_id}/password')
+def reset_user_password(user_id: int, data: UserPasswordIn, s=Depends(csrf), db: Session = Depends(get_db)):
+    """Admin sets a new password and ends every session of that user."""
+    require_permission(s, 'manage_users')
+    user = db.get(User, user_id)
+    if not user:
+        raise HTTPException(404, 'User not found')
+    user.password_hash = ph.hash(data.password)
+    for sess in db.query(AppSession).filter(AppSession.user_id == user.id, AppSession.revoked_at.is_(None)).all():
+        sess.revoked_at = now()
+    audit(db, action='user_password_reset', resource_type='user', actor_user_id=s.user_id, resource_id=user.id)
+    db.commit()
+    return serialize_user_admin(user)
+
+
 @app.patch('/api/users/{user_id}')
 def update_user_admin(user_id: int, data: UserAdminIn, s=Depends(csrf), db: Session = Depends(get_db)):
     require_permission(s, 'manage_users')

@@ -99,3 +99,45 @@ test('a server refusal is shown to the user and the list is reloaded', async () 
   assert.equal(t.calls.notify[0][1], 'err');
   assert.equal(t.calls.loads, 1);
 });
+
+test('Users tab has an Add user button and a Reset password action per other user', () => {
+  const out = render(admin);
+  assert.match(out, /onclick="addUserForm\(\)"[^>]*>Add user/);
+  assert.match(out, /resetPasswordForm\(2\)/);
+  assert.match(out, /resetPasswordForm\(3\)/);
+  assert.doesNotMatch(out, /resetPasswordForm\(1\)/);
+});
+
+test('Add user form asks for email, role, and an optional password, and says SSO-only when blank', () => {
+  const src = line(/function addUserForm\(\)\{.*\n/);
+  const drawer = { classList: { add() {} }, innerHTML: '' };
+  new Function('drawer', src + '; addUserForm();')(drawer);
+  for (const id of ['newUserEmail', 'newUserName', 'newUserRole', 'newUserPassword']) assert.match(drawer.innerHTML, new RegExp(`id="${id}"`));
+  assert.match(drawer.innerHTML, /sign in with SSO only/i);
+  assert.match(drawer.innerHTML, /submitAddUser\(\)/);
+});
+
+test('submitAddUser posts the form to /api/users and omits an empty password', async () => {
+  const src = line(/async function submitAddUser\(\)\{.*\n/);
+  const el = (v) => ({ value: v, textContent: '' });
+  const calls = [];
+  const run = new Function('api', 'notify', 'loadUsers', 'drawer', 'newUserEmail', 'newUserName', 'newUserRole', 'newUserPassword', 'userErr',
+    src + '; return submitAddUser;');
+  const mk = (pw) => run(async (u, o) => { calls.push([u, o]); return {}; }, () => {}, async () => {}, { classList: { remove() {} } },
+    el('A@x.io'), el('Ann'), el('maintainer'), el(pw), el(''));
+  await mk('')();
+  assert.equal(calls[0][0], '/api/users');
+  assert.deepEqual(calls[0][1].body, { email: 'A@x.io', display_name: 'Ann', role: 'maintainer' });
+  await mk('a-long-enough-pw')();
+  assert.equal(calls[1][1].body.password, 'a-long-enough-pw');
+});
+
+test('reset password form posts to the per-user password route', async () => {
+  const src = line(/async function submitResetPassword\(id\)\{.*\n/);
+  const calls = [];
+  const fn = new Function('api', 'notify', 'drawer', 'resetPw', 'userErr', src + '; return submitResetPassword;')(
+    async (u, o) => { calls.push([u, o]); return {}; }, () => {}, { classList: { remove() {} } }, { value: 'brand-new-password-1' }, { textContent: '' });
+  await fn(7);
+  assert.equal(calls[0][0], '/api/users/7/password');
+  assert.equal(calls[0][1].body.password, 'brand-new-password-1');
+});

@@ -156,3 +156,73 @@ def test_state_changing_call_needs_csrf(world):
     a = auth(u['admin'])
     a['headers'] = {}
     assert c.patch(f'/api/users/{u["ro"].id}', json={'role': 'maintainer'}, **a).status_code in (401, 403)
+
+
+# ---- create user and admin password reset ----
+def _create(c, a, **body):
+    return c.post('/api/users', json=body, **a)
+
+
+def test_admin_creates_a_password_user_who_can_log_in_and_it_is_audited(world):
+    c, u, auth, db = world
+    r = _create(c, auth(u['admin']), email=f'{PREFIX}New@Example.local', username=f'{PREFIX}new', display_name='New Person', role='maintainer', password='a-long-enough-pass')
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body['email'] == f'{PREFIX}new@example.local' and body['role'] == 'maintainer' and body['is_active'] is True
+    assert not any('password' in k or 'hash' in k for k in body)
+    login = c.post('/api/auth/login', json={'email': f'{PREFIX}new@example.local', 'password': 'a-long-enough-pass'})
+    assert login.status_code == 200, login.text
+    ev = db.query(AuditEvent).filter(AuditEvent.action == 'user_created', AuditEvent.resource_id == str(body['id'])).one()
+    assert 'a-long-enough-pass' not in (ev.after_summary or '') + (ev.metadata_json or '')
+
+
+def test_admin_creates_an_sso_only_user_with_no_usable_password(world):
+    c, u, auth, db = world
+    r = _create(c, auth(u['admin']), email=f'{PREFIX}sso@example.local', role='read_only')
+    assert r.status_code == 200, r.text
+    row = db.get(User, r.json()['id'])
+    assert row.password_hash and row.role == 'read_only' and row.is_active is True
+    assert c.post('/api/auth/login', json={'email': f'{PREFIX}sso@example.local', 'password': ''}).status_code in (400, 401, 422)
+
+
+@pytest.mark.parametrize('who', ['maint', 'ro'])
+def test_non_admins_cannot_create_users(world, who):
+    c, u, auth, db = world
+    assert _create(c, auth(u[who]), email=f'{PREFIX}x@example.local', role='read_only').status_code == 403
+    assert db.query(User).filter(User.email == f'{PREFIX}x@example.local').count() == 0
+
+
+@pytest.mark.parametrize('body', [
+    {'email': 'not-an-email', 'role': 'read_only'},
+    {'email': f'{PREFIX}y@example.local', 'role': 'root'},
+    {'email': f'{PREFIX}y@example.local', 'role': 'read_only', 'password': 'short'},
+])
+def test_create_user_rejects_bad_input(world, body):
+    c, u, auth, db = world
+    assert _create(c, auth(u['admin']), **body).status_code in (400, 422)
+    assert db.query(User).filter(User.email == f'{PREFIX}y@example.local').count() == 0
+
+
+def test_create_user_refuses_a_duplicate_email_or_username(world):
+    c, u, auth, db = world
+    a = auth(u['admin'])
+    assert _create(c, a, email=u['ro'].email.upper(), role='read_only').status_code == 409
+    assert _create(c, a, email=f'{PREFIX}z@example.local', username=u['ro'].username, role='read_only').status_code == 409
+
+
+def test_admin_resets_a_password_and_it_ends_that_users_sessions_and_is_audited(world):
+    c, u, auth, db = world
+    victim = auth(u['maint'])
+    assert c.get('/api/session', **victim).status_code == 200
+    r = c.post(f"/api/users/{u['maint'].id}/password", json={'password': 'brand-new-password-1'}, **auth(u['admin']))
+    assert r.status_code == 200, r.text
+    assert c.get('/api/session', **victim).status_code == 401
+    assert c.post('/api/auth/login', json={'email': u['maint'].email, 'password': 'brand-new-password-1'}).status_code == 200
+    ev = db.query(AuditEvent).filter(AuditEvent.action == 'user_password_reset', AuditEvent.resource_id == str(u['maint'].id)).one()
+    assert 'brand-new-password-1' not in (ev.after_summary or '') + (ev.metadata_json or '')
+
+
+def test_password_reset_needs_admin_and_12_chars(world):
+    c, u, auth, db = world
+    assert c.post(f"/api/users/{u['ro'].id}/password", json={'password': 'long-enough-pass-1'}, **auth(u['maint'])).status_code == 403
+    assert c.post(f"/api/users/{u['ro'].id}/password", json={'password': 'short'}, **auth(u['admin'])).status_code in (400, 422)
