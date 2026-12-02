@@ -1,5 +1,5 @@
-const CACHE = 'ha-fleet-manager-v37';
-const APP_SHELL = ['/', '/assets/fleet-mobile.css?v=37', '/assets/fleet-mobile.js?v=37', '/assets/fleet-refresh.js?v=37', '/assets/fleet-access.js?v=37', '/assets/fleet-access-ui.js?v=37', '/assets/ha-fleet-logo-256.webp', '/manifest.webmanifest'];
+const CACHE = 'ha-fleet-manager-v38';
+const APP_SHELL = ['/', '/assets/fleet-mobile.css?v=38', '/assets/fleet-mobile.js?v=38', '/assets/fleet-refresh.js?v=38', '/assets/fleet-access.js?v=38', '/assets/fleet-access-ui.js?v=38', '/assets/ha-fleet-logo-256.webp', '/manifest.webmanifest'];
 self.addEventListener('install', event => {
   event.waitUntil(caches.open(CACHE).then(cache => cache.addAll(APP_SHELL)).then(() => self.skipWaiting()));
 });

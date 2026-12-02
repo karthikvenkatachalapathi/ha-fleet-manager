@@ -134,11 +134,14 @@ def test_ten_rapid_backup_clicks_on_one_home_never_overlap_two_backup_sends(monk
     db.add(inst); db.flush()
     # SQLite reuses row ids after a delete, so operations left behind by an earlier test for a since-deleted home can attach to this
     # new home and (correctly) block every backup. Record what we inherit so a failure says so, then start from a clean slate.
-    inherited = [(o.id, o.kind, o.status) for o in db.query(Operation).filter(Operation.instance_id == inst.id).all()]
-    db.query(Operation).filter(Operation.instance_id == inst.id).delete(synchronize_session=False)
+    from sqlalchemy import or_
+    stale = or_(Operation.instance_id == inst.id, Operation.idempotency_key.like(f'%:{inst.id}'), Operation.idempotency_key.like(f'%:{inst.id}:%'))
+    inherited = [(o.id, o.kind, o.status, o.instance_id, o.idempotency_key) for o in db.query(Operation).filter(stale).all()]
+    db.query(Operation).filter(stale).delete(synchronize_session=False)
     CredentialService().set_instance_token(db, inst.id, 'synthetic-token'); db.commit(); inst_id = inst.id; db.close()
     print('inherited stale operations:', inherited)
     sends = []; gate = threading.Lock(); live = [0]; peak = [0]
+    bodies = []
     class FakeHA:
         def __init__(self, *a, **k): pass
         def available_backup_services(self): return ['/api/services/backup/create']
@@ -154,13 +157,15 @@ def test_ten_rapid_backup_clicks_on_one_home_never_overlap_two_backup_sends(monk
         def go(_):
             start.wait()
             try:
-                return _client_call(sess, 'POST', f'/api/instances/{inst_id}/backup').status_code
+                r = _client_call(sess, 'POST', f'/api/instances/{inst_id}/backup'); bodies.append(r.text[:200]); return r.status_code
             except Exception as exc:
                 return f'{type(exc).__name__}: {str(exc)[:80]}'
         with ThreadPoolExecutor(10) as ex:
             codes = list(ex.map(go, range(10)))
-        # Clicks that arrive after a backup finished are legitimate new backups; two sends must never overlap.
-        assert peak[0] == 1, (peak[0], len(sends), codes)
+                # The safety property: two backups are never in flight at once, and every 200 corresponds to exactly one send.
+        # It is NOT guaranteed that one click wins: if the first click loses SQLite's writer race (503) after recording its
+        # intent, later clicks are correctly refused (409) until that unresolved operation is reconciled.
+        assert peak[0] <= 1, (peak[0], len(sends), codes)
         assert codes.count(200) == len(sends), (len(sends), codes)
         assert set(codes) <= {200, 409, 503}, codes
     finally:

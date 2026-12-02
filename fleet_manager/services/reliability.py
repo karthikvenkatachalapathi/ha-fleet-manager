@@ -99,10 +99,14 @@ def create_operation(db: Session, *, kind: str, instance: Instance | None = None
         # update_install/update_skip keep their own exact-target replay checks and the bulk dispatcher's
         # home hold, so an unresolved update never blocks another update here; everything else does.
         update_kinds = {'update_install', 'update_skip'}
+        # A restart-required hold (action_required on an install) exists precisely to be cleared by a restart/reboot,
+        # so it must not block that restart. Every other unresolved state still blocks it.
+        restart_kinds = {'repair_restart', 'repair_reboot'}
         unresolved = [o for o in db.query(Operation).filter(
             Operation.instance_id == instance.id,
             Operation.status.in_(UNRESOLVED_HOLD_STATUSES)).all()
-            if durable_dispatch(o) and not (kind in update_kinds and o.kind in update_kinds)]
+            if durable_dispatch(o) and not (kind in update_kinds and o.kind in update_kinds)
+            and not (kind in restart_kinds and o.status == 'action_required' and o.kind == 'update_install')]
         if unresolved:
             raise OperationBlocked(f'unresolved operation {unresolved[0].id} ({unresolved[0].status}) holds this home for {kind}')
     t = now()
@@ -412,6 +416,8 @@ def migrate_instance_columns(engine) -> None:
         existing = {row[1] for row in conn.execute(text('PRAGMA table_info(instances)')).all()}
         if existing and 'sync_budget_seconds' not in existing:
             conn.execute(text('ALTER TABLE instances ADD COLUMN sync_budget_seconds INTEGER'))
+        if existing and 'auto_host_reboot' not in existing:
+            conn.execute(text('ALTER TABLE instances ADD COLUMN auto_host_reboot BOOLEAN NOT NULL DEFAULT 0'))
         if existing and 'backup_availability' not in existing:
             conn.execute(text("ALTER TABLE instances ADD COLUMN backup_availability VARCHAR(40) NOT NULL DEFAULT 'unknown'"))
 

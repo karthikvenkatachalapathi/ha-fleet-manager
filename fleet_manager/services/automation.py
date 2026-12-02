@@ -666,6 +666,85 @@ def _restart_repair_issues(adapter: HomeAssistantAdapter) -> list[dict] | None:
             })
     return issues
 
+# --- Automatic restart of a "restart required" hold --------------------------------------------------------------------
+# A bulk queue that is waiting behind an install that needs a restart clears that hold itself instead of waiting for a human
+# to open Repairs. Home Assistant Core restarts need no opt-in; a HOST reboot only happens on homes with auto_host_reboot on.
+# Safety rules, each pinned by tests/test_auto_restart.py:
+#   * one restart/reboot per hold, ever: the idempotency key includes the hold id and is checked across ALL statuses
+#   * the intent is committed before anything is sent; an unclear outcome is never retried
+#   * unreadable or empty Repairs evidence never triggers a restart
+#   * if a restart that verifiably happened did not clear the hold, the queue is blocked for a human, not restarted again
+HOST_REBOOT_SETTLE_SECONDS = 3
+RESTART_CLEAR_GRACE_SECONDS = 180
+AUTO_RESTART_ENABLED = os.environ.get('FLEET_MANAGER_AUTO_RESTART', '1') not in {'0', 'false', 'off', 'no'}
+
+
+def _needs_host_reboot(repairs: list[dict]) -> bool:
+    return any(str(r.get('domain')) == 'hassio' and 'reboot' in (str(r.get('issue_id', '')) + ' ' + str(r.get('translation_key', ''))).lower() for r in repairs)
+
+
+def auto_clear_restart_hold(db: Session, inst: Instance, hold: Operation, *, actor_email: str | None = None):
+    """Try to clear one restart-required hold. Returns (item_status, reason, sent). Never raises for HA/network problems."""
+    if not AUTO_RESTART_ENABLED:
+        return 'waiting_verification', f'waiting_for_restart:{hold.id}', False
+    token = CredentialService().get_instance_token(db, inst.id)
+    adapter = HomeAssistantAdapter(inst, token)
+    db.commit()  # no transaction held across the Home Assistant read
+    repairs = _restart_repair_issues(adapter)
+    if repairs is None:
+        return 'waiting_verification', 'restart_evidence_unavailable', False
+    if not repairs:
+        return 'waiting_verification', 'waiting_for_restart_clearance', False  # hold is stale; its own reconcile releases it
+    action = 'host_reboot' if _needs_host_reboot(repairs) else 'ha_restart'
+    if action == 'host_reboot' and not inst.auto_host_reboot:
+        return 'waiting_verification', 'waiting_for_host_reboot_approval', False
+    kind = 'repair_reboot' if action == 'host_reboot' else 'repair_restart'
+    key = f'{kind}:{inst.id}:auto:{hold.id}'
+    prior = db.query(Operation).filter(Operation.idempotency_key == key).order_by(Operation.id.desc()).first()
+    if prior is not None:
+        if prior.status != 'succeeded':
+            return 'blocked', 'restart_outcome_unknown', False          # never resend after an unclear or failed attempt
+        ended = prior.ended_at
+        waited = (now() - ended.replace(tzinfo=ended.tzinfo or timezone.utc)).total_seconds() if ended else 0
+        if waited >= RESTART_CLEAR_GRACE_SECONDS:
+            return 'blocked', 'restart_did_not_clear_hold', False
+        return 'waiting_verification', 'waiting_for_restart_clearance', False
+    request_id = secrets.token_urlsafe(12)
+    try:
+        op = create_operation(db, kind=kind, instance=inst, request_id=request_id, idempotency_key=key, recovery_action='retry_restart',
+                              details={'dispatch_protocol': 2, 'auto': True, 'hold_operation_id': hold.id, 'actor': actor_email or 'automation',
+                                       'repairs': [r.get('issue_id') for r in repairs][:5]})
+    except ValueError:
+        return 'waiting_verification', 'waiting_for_concurrent_operation', False
+    if op.request_id != request_id:
+        return 'waiting_verification', 'waiting_for_concurrent_operation', False
+    db.commit()  # persist intent before any effect is sent
+    try:
+        if action == 'host_reboot':
+            adapter.trigger_shutdown_automations('host_reboot')
+            inst.connectivity_state = 'restarting'; inst.health_state = 'restarting'; inst.last_failed_connection = now()
+            db.commit()  # release the SQLite writer; never held across the settle sleep or the reboot call
+            time.sleep(HOST_REBOOT_SETTLE_SECONDS)
+            adapter.host_reboot()
+        else:
+            adapter.post('/api/services/homeassistant/restart', {})
+            inst.connectivity_state = 'restarting'; inst.health_state = 'restarting'; inst.last_failed_connection = now()
+        op.status = 'restarting'; op.state = 'restarting'; op.started_at = now(); op.attempt_count = (op.attempt_count or 0) + 1
+        audit(db, action='auto_restart_requested', resource_type='instance', resource_id=inst.id, instance_id=inst.id, request_id=op.request_id,
+              metadata={'action': action, 'hold_operation_id': hold.id, 'operation_id': op.id, 'queued_work_waiting': True})
+        db.commit()
+        return 'waiting_verification', f'restarting_to_continue:{action}', True
+    except Exception as exc:
+        db.rollback()
+        op = db.get(Operation, op.id)
+        op.status = 'outcome_unknown'; op.state = 'outcome_unknown'; op.error_code = type(exc).__name__
+        op.error_message = safe_exception_message(exc); op.ended_at = now()
+        audit(db, action='auto_restart_failed', resource_type='instance', resource_id=inst.id, instance_id=inst.id, result='failed',
+              metadata={'action': action, 'hold_operation_id': hold.id, 'operation_id': op.id, 'error': type(exc).__name__})
+        db.commit()
+        return 'blocked', 'restart_outcome_unknown', True
+
+
 def install_update(db: Session, inst: Instance, update: UpdateRecord, *, actor: str = 'automation', batch_id=None, dispatch_guard=None) -> Operation:
     """Reserve and commit before I/O; exactly one version-pinned POST per intent."""
     target, entity, iid, uid = update.available_version, update.entity_id, inst.id, update.id

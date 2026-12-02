@@ -110,6 +110,7 @@ class InstanceUpdateIn(BaseModel):
     location: str | None = None
     tags: list[str] | None = None
     sync_budget_seconds: int | None = Field(default=None, ge=10, le=900)  # null = reset to default
+    auto_host_reboot: bool | None = None
 class DeploymentPlanIn(BaseModel):
     name: str
     update_ids: list[int]
@@ -458,7 +459,7 @@ async def audit_mutating_api_requests(request: Request, call_next):
     return response
 
 def serialize_instance(i: Instance):
-    return {k:getattr(i,k) for k in ['id','friendly_name','url','environment','location','installation_type','ha_core_version','supervisor_version','ha_os_version','connectivity_state','health_state','available_updates','critical_updates','pending_approvals','backup_compliance_state','backup_availability','maintenance_window','update_policy','maintenance_hold'] } | {
+    return {k:getattr(i,k) for k in ['id','friendly_name','url','environment','location','installation_type','ha_core_version','supervisor_version','ha_os_version','connectivity_state','health_state','available_updates','critical_updates','pending_approvals','backup_compliance_state','backup_availability','maintenance_window','update_policy','maintenance_hold'] } | {'auto_host_reboot': bool(i.auto_host_reboot)} | {
         'tags':[t for t in i.tags.split(',') if t],
         'credential_configured': True,
         'sync_budget_seconds': i.sync_budget_seconds,
@@ -1062,6 +1063,9 @@ def update_instance(instance_id:int, data: InstanceUpdateIn, s=Depends(csrf), db
     if data.location is not None: inst.location=data.location
     if data.tags is not None: inst.tags=','.join(data.tags)
     if 'sync_budget_seconds' in data.model_fields_set: inst.sync_budget_seconds=data.sync_budget_seconds  # explicit null resets
+    if data.auto_host_reboot is not None and data.auto_host_reboot != bool(inst.auto_host_reboot):
+        inst.auto_host_reboot = data.auto_host_reboot
+        audit(db, action='instance_auto_host_reboot_changed', resource_type='instance', actor_user_id=s.user_id, resource_id=inst.id, instance_id=inst.id, after={'auto_host_reboot': inst.auto_host_reboot})
     inst.last_successful_connection=now(); inst.connectivity_state='online'; inst.health_state='healthy'
     after={'name': inst.friendly_name, 'url_host': inst.url.split('//')[-1].split('/')[0], 'environment': inst.environment, 'location': inst.location, 'tags': inst.tags, 'token_replaced': bool(candidate_token)}
     audit(db, action='instance_updated', resource_type='instance', actor_user_id=s.user_id, resource_id=inst.id, instance_id=inst.id, before=before, after=after)
