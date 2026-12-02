@@ -1,4 +1,4 @@
-"""Encrypt secret fields inside policy_settings JSON (OIDC client secret, notification credentials).
+"""Encrypt secret fields inside policy_settings JSON (notification credentials).
 
 AES-256-GCM with the same master key as instance tokens. Each value is bound to its setting key and
 field name via AAD, so a ciphertext copied into another field does not decrypt. Legacy plaintext rows
@@ -19,7 +19,6 @@ from ..settings import get_master_key
 
 PREFIX = 'enc:v1:'
 SECRET_FIELDS: dict[str, frozenset[str]] = {
-    'oidc_settings': frozenset({'client_secret'}),
     'notification_settings': frozenset({'ntfy_token', 'pushover_user_key', 'pushover_app_token',
                                          'smtp_password', 'telegram_bot_token'}),
 }
