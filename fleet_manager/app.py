@@ -21,6 +21,7 @@ from fastapi.middleware.gzip import GZipMiddleware
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from sqlalchemy import text
 from sqlalchemy import or_, update
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 from .db import Base, engine, get_db, SessionLocal
 from .models import DeletedInstanceArchive, Approval, AuditEvent, BackupRecord, DeploymentPlan, Instance, InstanceCredential, JobRun, Notification, Operation, PolicySetting, Schedule, UpdateRecord, User, Session as AppSession, now
@@ -53,6 +54,16 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title='Home Assistant Fleet Manager', version='0.1.0', lifespan=lifespan)
+
+
+@app.exception_handler(OperationalError)
+async def database_busy_handler(request, exc):
+    """SQLite allows one writer. When many arrive at once the loser can time out with 'database is locked'. That is a
+    retryable condition, not a server fault: answer 503 + Retry-After instead of an unhandled 500. Any other database
+    error is re-raised unchanged."""
+    if 'database is locked' in str(exc).lower() or 'database table is locked' in str(exc).lower():
+        return JSONResponse({'detail': 'The database is busy; please retry'}, status_code=503, headers={'Retry-After': '2'})
+    raise exc
 app.add_middleware(GZipMiddleware, minimum_size=1024)
 
 SECURITY_HEADERS = {
@@ -684,7 +695,16 @@ def create_user_admin(data: UserCreateIn, s=Depends(csrf), db: Session = Depends
     user = User(email=data.email, username=username, display_name=(data.display_name or '').strip() or None,
                 password_hash=ph.hash(data.password or secrets.token_urlsafe(32)), role=data.role, is_active=True)
     db.add(user)
-    db.flush()
+    try:
+        db.flush()
+    except (IntegrityError, OperationalError) as exc:
+        # Two admins (or a double click) created the same email/username at once. The unique constraint decides the winner;
+        # SQLite may instead refuse a read-then-write upgrade as 'database is locked' when another writer committed in between.
+        db.rollback()
+        taken = db.query(User).filter((User.email == data.email) | ((User.username == username) if username else False)).first()
+        if isinstance(exc, IntegrityError) or taken:
+            raise HTTPException(409, 'A user with this email or username already exists')
+        raise HTTPException(503, 'The database was busy; try again')
     after = serialize_user_admin(user)
     audit(db, action='user_created', resource_type='user', actor_user_id=s.user_id, resource_id=user.id, after=after,
           metadata={'sign_in': 'password' if data.password else 'sso_only'})
@@ -1484,11 +1504,15 @@ def resolve_operation_holds_bulk(data: OperationBulkResolveIn, s=Depends(csrf), 
         if op.status not in UNRESOLVED_HOLD_STATUSES:
             skipped.append({'operation_id': oid, 'reason': f'already {op.status}'}); continue
         before = op.status
-        op.status = HOLD_RESOLUTIONS['dismissed']
-        op.state = 'Resolved by operator (dismissed)'
-        op.ended_at = now()
-        op.error_code = 'operator_resolved'
-        op.error_message = safe_exception_message(Exception(note[:300]))
+        # Compare-and-set: only the caller whose UPDATE still sees an unresolved status wins. A second admin clearing the
+        # same hold at the same moment matches zero rows, so it is skipped and no second audit row is written.
+        won = db.execute(update(Operation).where(Operation.id == oid, Operation.status.in_(tuple(UNRESOLVED_HOLD_STATUSES))).values(
+            status=HOLD_RESOLUTIONS['dismissed'], state='Resolved by operator (dismissed)', ended_at=now(),
+            error_code='operator_resolved', error_message=safe_exception_message(Exception(note[:300])))).rowcount
+        if won != 1:
+            db.expire(op)
+            skipped.append({'operation_id': oid, 'reason': 'already cleared by someone else'}); continue
+        db.refresh(op)
         audit(db, action='operation_hold_resolved', resource_type='operation', actor_user_id=s.user_id, resource_id=str(op.id),
               instance_id=op.instance_id, request_id=op.request_id, before={'status': before}, after={'status': op.status},
               metadata={'resolution': 'dismissed', 'note': note[:500], 'kind': op.kind, 'bulk': True})
