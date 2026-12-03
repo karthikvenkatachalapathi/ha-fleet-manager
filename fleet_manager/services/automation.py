@@ -631,6 +631,24 @@ def _poll_update_install_result(adapter: HomeAssistantAdapter, entity_id: str, t
 
 
 
+# Updates of these categories can themselves require a restart/reboot, so they never get a baseline: every flag counts.
+RESTART_CAPABLE_CATEGORIES = {'Core', 'OS', 'Supervisor'}
+
+
+def _repair_key(issue: dict) -> str:
+    return f"{issue.get('domain')}:{issue.get('issue_id')}"
+
+
+def split_restart_repairs(repairs: list[dict], details: dict) -> tuple[list[dict], list[dict]]:
+    """(new, preexisting). Flags already raised before the install was dispatched are preexisting and do not hold the
+    home for this install. With no recorded baseline (unreadable evidence, Core/OS/Supervisor, legacy rows) all count as new."""
+    baseline = details.get('restart_baseline') if isinstance(details, dict) else None
+    if not isinstance(baseline, list):
+        return list(repairs), []
+    known = set(baseline)
+    return [r for r in repairs if _repair_key(r) not in known], [r for r in repairs if _repair_key(r) in known]
+
+
 def _restart_repair_issues(adapter: HomeAssistantAdapter) -> list[dict] | None:
     """Return active HA repair issues that mean the install is not fully complete yet."""
     issues: list[dict] = []
@@ -782,6 +800,13 @@ def install_update(db: Session, inst: Instance, update: UpdateRecord, *, actor: 
     if int(attrs.get('supported_features') or 0) & UPDATE_FEATURE_BACKUP:
         payload['backup'] = True
     post_exception, response, post_attempted = None, None, False
+    if not already_installed and not in_progress and (update.category or '') not in RESTART_CAPABLE_CATEGORIES:
+        # Plain add-on/integration/firmware update: remember which restart flags were already raised before it, so a
+        # flag that predates this install is not blamed on it. Unreadable evidence records nothing (old behavior).
+        baseline = _restart_repair_issues(adapter)
+        if baseline is not None:
+            details['restart_baseline'] = sorted(_repair_key(r) for r in baseline)
+            op.details_json = json.dumps(details); db.commit()
     if not already_installed and not in_progress:
         # Authorization is checked again immediately before reservation/dispatch.
         if dispatch_guard:
@@ -804,6 +829,9 @@ def install_update(db: Session, inst: Instance, update: UpdateRecord, *, actor: 
     db.commit()
     success, after, after_attrs, observations = _poll_update_install_result(adapter, entity, target, attempts=1, delay=0)
     restart_repairs = _restart_repair_issues(adapter) if success else []
+    preexisting_repairs = []
+    if restart_repairs:
+        restart_repairs, preexisting_repairs = split_restart_repairs(restart_repairs, details)
     if success:
         update.installation_state = 'installed'
         update.installed_version = target
@@ -830,7 +858,7 @@ def install_update(db: Session, inst: Instance, update: UpdateRecord, *, actor: 
     update.raw_json = json.dumps(after, default=str)[:20000]
     details.update(backup_requested=bool(payload.get('backup')), service_payload=payload,
                    service_response='accepted' if response is not None else None,
-                   post_exception=post_exception, restart_repairs=restart_repairs,
+                   post_exception=post_exception, restart_repairs=restart_repairs, preexisting_restart_repairs=preexisting_repairs,
                    install_attempts=[] if already_installed or in_progress else [{'attempt': 1, 'service_payload': payload, 'error_type': post_exception['type'] if post_exception else None}],
                    before={k: attrs.get(k) for k in ['installed_version', 'latest_version', 'in_progress', 'update_percentage']},
                    after={k: after_attrs.get(k) for k in ['installed_version', 'latest_version', 'in_progress', 'update_percentage']},
