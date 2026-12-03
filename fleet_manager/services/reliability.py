@@ -324,8 +324,12 @@ def reconcile_operation(db: Session, op: Operation, *, adapter=None, now_value: 
         # Read restart evidence before changing status, even when the cached update
         # row was deleted. Missing/malformed evidence never releases a known hold.
         # Done before the fence below so no writer lock is held across this HA call.
-        from .automation import _restart_repair_issues
+        from .automation import _restart_repair_issues, split_restart_repairs
         repairs = _restart_repair_issues(adapter)
+        if repairs:
+            repairs, _preexisting = split_restart_repairs(repairs, _details(op))
+            if _preexisting:
+                _save(op, {'preexisting_restart_repairs': _preexisting})
     # Final fence (see lost_race above): covers the common path through the end of the function.
     if lost_race():
         return op

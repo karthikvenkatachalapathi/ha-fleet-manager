@@ -18,7 +18,7 @@ REBOOT = {'domain': 'hassio', 'issue_id': 'issue_system_reboot_required'}
 @pytest.fixture
 def ha(lab, monkeypatch):  # noqa: F811
     """Extends the shared fake Home Assistant with restart / reboot / repairs, recording everything that is sent."""
-    log = SimpleNamespace(restart=[], reboot=[], order=[], repairs=[], repair_homes=None, down=0, fail_restart=False, repairs_unreadable=False)
+    log = SimpleNamespace(restart=[], reboot=[], order=[], repairs=[], repair_homes=None, down=0, fail_restart=False, repairs_unreadable=False, installed=set(), hold_seeded=False)
     A, original_post = lab.Adapter, lab.Adapter.post
 
     def post(self, path, payload):
@@ -27,13 +27,18 @@ def ha(lab, monkeypatch):  # noqa: F811
             if log.fail_restart:
                 raise httpx.ReadTimeout('no answer')
             log.down = 1; return {}
+        if path == '/api/services/update/install':
+            log.installed.add(self.iid)
         return original_post(self, path, payload)
 
     def list_repairs(self):
+        # These tests model flags the install itself raises: a home shows its flags only once an install was sent to it
+        # (a flag already present before the install is covered by test_bulk_repair.py).
         self.probe()
         if log.repairs_unreadable:
             raise httpx.ConnectError('repairs unreadable')
-        return list(log.repairs) if log.repair_homes is None or self.iid in log.repair_homes else []
+        visible = (log.repair_homes is None or self.iid in log.repair_homes) and (self.iid in log.installed or log.hold_seeded)
+        return list(log.repairs) if visible else []
 
     def test_connection(self):
         if log.down > 0:

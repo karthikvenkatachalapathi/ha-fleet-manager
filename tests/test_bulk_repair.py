@@ -286,11 +286,24 @@ def test_human_permission_revoked_during_preflight_prevents_post(lab, monkeypatc
     assert lab.summary(result['job_id'])['results'][0]['status'] == 'blocked'
 
 
+def _flag_raised_by_install(lab, monkeypatch, repairs):
+    """Fake home whose reboot-required flag appears only once an install has been sent (the install caused it)."""
+    original = lab.Adapter.post
+    def post(self, path, payload):
+        out = original(self, path, payload)
+        if path.endswith('/install') and not repairs:
+            repairs.append({'domain': 'hassio', 'issue_id': 'issue_system_reboot_required'})
+        return out
+    monkeypatch.setattr(lab.Adapter, 'post', post)
+    monkeypatch.setattr(lab.Adapter, 'list_repairs', lambda self: list(repairs))
+
+
 def test_restart_required_holds_same_home_queue_until_verified_clear(lab, monkeypatch):
     # Host-reboot holds stay manual unless the home opted in (auto_host_reboot). Core restarts are automatic: see test_auto_restart.py.
+    # The flag must be NEW (raised after the install was dispatched) to hold the queue; see the preexisting-flag tests below.
     ids = lab.seed((2,)); result = lab.queue(ids)
-    repairs = [{'domain': 'hassio', 'issue_id': 'issue_system_reboot_required'}]
-    monkeypatch.setattr(lab.Adapter, 'list_repairs', lambda self: list(repairs))
+    repairs = []
+    _flag_raised_by_install(lab, monkeypatch, repairs)
     bulk.run_cycle(lab.factory); lab.finish(); bulk.run_cycle(lab.factory)
     assert len(lab.posts) == 1
     assert lab.summary(result['job_id'])['action_required'] == 1
@@ -343,3 +356,120 @@ def test_enqueue_stores_the_update_and_home_names_with_each_item_so_history_stay
         assert row['component'] == upd.component and row['home'] == inst.friendly_name and row['home']
         gone = next(r for r in result['results'] if r['update'] == 999999)
         assert gone['component'] is None and gone['home'] is None
+
+
+FLAG = {'domain': 'hassio', 'issue_id': 'issue_system_reboot_required'}
+
+
+def test_preexisting_reboot_flag_does_not_hold_later_addon_updates(lab, monkeypatch):
+    ids = lab.seed((3,)); result = lab.queue(ids)
+    monkeypatch.setattr(lab.Adapter, 'list_repairs', lambda self: [dict(FLAG)])   # raised before anything was installed
+    for _ in range(6):
+        bulk.run_cycle(lab.factory); lab.finish()
+    assert len(lab.posts) == 3
+    end = lab.summary(result['job_id'])
+    assert end['action_required'] == 0 and end['updated'] == 3 and end['status'] == 'succeeded'
+    with lab.factory() as db:
+        ops = db.query(Operation).filter(Operation.kind == 'update_install').all()
+        assert [o.status for o in ops] == ['succeeded'] * 3
+        d = json.loads(ops[0].details_json)
+        assert d['restart_baseline'] == ['hassio:issue_system_reboot_required']
+        assert d['restart_repairs'] == [] and d['preexisting_restart_repairs'][0]['issue_id'] == FLAG['issue_id']
+
+
+def test_a_second_flag_raised_by_the_install_still_holds_even_with_a_preexisting_one(lab, monkeypatch):
+    ids = lab.seed((2,)); result = lab.queue(ids)
+    repairs = [dict(FLAG)]
+    original = lab.Adapter.post
+    def post(self, path, payload):
+        out = original(self, path, payload)
+        if path.endswith('/install') and len(repairs) == 1:
+            repairs.append({'domain': 'homeassistant', 'issue_id': 'restart_required'})
+        return out
+    monkeypatch.setattr(lab.Adapter, 'post', post)
+    monkeypatch.setattr(lab.Adapter, 'list_repairs', lambda self: list(repairs))
+    bulk.run_cycle(lab.factory); lab.finish(); bulk.run_cycle(lab.factory)
+    assert len(lab.posts) == 1 and lab.summary(result['job_id'])['action_required'] == 1
+
+
+def test_unreadable_repairs_before_dispatch_records_no_baseline_and_keeps_old_behavior(lab, monkeypatch):
+    ids = lab.seed((2,)); result = lab.queue(ids)
+    calls = {'n': 0}
+    def repairs(self):
+        calls['n'] += 1
+        if calls['n'] == 1: raise RuntimeError('unreadable')       # the baseline read
+        return [dict(FLAG)]
+    monkeypatch.setattr(lab.Adapter, 'list_repairs', repairs)
+    bulk.run_cycle(lab.factory); lab.finish(); bulk.run_cycle(lab.factory)
+    assert len(lab.posts) == 1 and lab.summary(result['job_id'])['action_required'] == 1
+    with lab.factory() as db:
+        assert 'restart_baseline' not in json.loads(db.query(Operation).first().details_json)
+
+
+def test_core_os_supervisor_updates_never_use_a_baseline(lab, monkeypatch):
+    ids = lab.seed((2,))
+    with lab.factory() as db:
+        db.get(UpdateRecord, ids[0]).category = 'Core'; db.commit()
+    result = lab.queue(ids)
+    monkeypatch.setattr(lab.Adapter, 'list_repairs', lambda self: [dict(FLAG)])
+    for _ in range(3):
+        bulk.run_cycle(lab.factory); lab.finish()
+    with lab.factory() as db:
+        core = [o for o in db.query(Operation).filter(Operation.kind == 'update_install').all()
+                if json.loads(o.details_json).get('entity_id') == 'update.h0_0'][0]
+        d = json.loads(core.details_json)
+        assert 'restart_baseline' not in d and d['restart_repairs'] and core.status == 'action_required'
+
+
+def _unknown_op(lab, iid, entity, kind='update_install'):
+    with lab.factory() as db:
+        op = create_operation(db, kind=kind, instance=db.get(Instance, iid), idempotency_key=f'u:{kind}:{entity}',
+                              details={'dispatch_protocol': 2, 'entity_id': entity, 'target_version': '2'})
+        op.status = 'outcome_unknown'; op.state = 'outcome_unknown'; op.ended_at = now(); db.commit()
+
+
+def test_unconfirmed_update_does_not_block_other_updates_on_the_same_home(lab):
+    ids = lab.seed((3,))
+    with lab.factory() as db: iid = db.query(Instance).first().id
+    _unknown_op(lab, iid, 'update.h0_0')                   # the first update's outcome was never confirmed
+    result = lab.queue(ids)
+    for _ in range(5):
+        bulk.run_cycle(lab.factory); lab.finish()
+    sent = {p['entity_id'] for _, p in lab.posts}
+    assert sent == {'update.h0_1', 'update.h0_2'}          # unrelated updates proceed
+    results = {r['update']: r for r in lab.summary(result['job_id'])['results']}
+    assert results[ids[0]]['status'] == 'blocked' and results[ids[0]]['reason'].startswith('previous_outcome_unverified')
+
+
+def test_unconfirmed_update_still_blocks_a_resend_of_the_same_component(lab):
+    ids = lab.seed((1,))
+    with lab.factory() as db: iid = db.query(Instance).first().id
+    _unknown_op(lab, iid, 'update.h0_0')
+    result = lab.queue(ids)
+    for _ in range(3):
+        bulk.run_cycle(lab.factory); lab.finish()
+    assert lab.posts == []
+    assert lab.summary(result['job_id'])['results'][0]['reason'].startswith('previous_outcome_unverified')
+
+
+def test_unresolved_restart_or_backup_still_holds_every_update_on_the_home(lab):
+    for kind in ('repair_restart', 'backup_create'):
+        ids = lab.seed((1,))
+        with lab.factory() as db: iid = db.query(Instance).order_by(Instance.id.desc()).first().id
+        _unknown_op(lab, iid, 'update.whatever', kind=kind)
+        before = len(lab.posts)
+        result = lab.queue(ids)
+        for _ in range(3):
+            bulk.run_cycle(lab.factory); lab.finish()
+        assert len(lab.posts) == before, kind
+        assert lab.summary(result['job_id'])['results'][0]['reason'].startswith('previous_outcome_unverified'), kind
+
+
+def test_unconfirmed_update_on_one_home_never_affects_another_home(lab):
+    ids = lab.seed((1, 1))
+    with lab.factory() as db: homes = [i.id for i in db.query(Instance).order_by(Instance.id)]
+    _unknown_op(lab, homes[0], 'update.h0_0')
+    lab.queue(ids)
+    for _ in range(3):
+        bulk.run_cycle(lab.factory); lab.finish()
+    assert [p['entity_id'] for _, p in lab.posts] == ['update.h1_0']

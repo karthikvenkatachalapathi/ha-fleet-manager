@@ -259,12 +259,20 @@ def run_cycle(session_factory, *, install=None, skip=None, review=None):
                         continue
                     # Preserve legacy eligibility: historical unknown rows predate
                     # durable dispatch and must not freeze unrelated future targets.
-                    # Exact-target legacy replay is still rejected by install/skip;
-                    # every new durable-protocol ambiguity holds its whole home.
+                    # Exact-target legacy replay is still rejected by install/skip.
+                    # A new durable ambiguity on an UPDATE holds only later updates of the SAME entity (the effect may
+                    # still be in flight or applied, so never resend it); it no longer freezes unrelated updates on the
+                    # home. Any other unresolved kind (restart, reboot, backup) still holds the whole home.
+                    target_entity = getattr(db.get(UpdateRecord, item['update']), 'entity_id', None)
+                    def _holds(op):
+                        if op.kind not in {'update_install', 'update_skip'}:
+                            return True
+                        held = json.loads(op.details_json or '{}').get('entity_id')
+                        return held is None or target_entity is None or held == target_entity
                     uncertain = next((op for op in db.query(Operation).filter(
                         Operation.instance_id == iid,
                         Operation.status.in_(['outcome_unknown', 'manual_intervention_required'])).all()
-                        if durable_dispatch(op)), None)
+                        if durable_dispatch(op) and _holds(op)), None)
                     if uncertain:
                         item.update(status='blocked', reason=f'previous_outcome_unverified:{uncertain.id}')
                         continue
